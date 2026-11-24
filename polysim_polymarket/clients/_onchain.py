@@ -45,11 +45,18 @@ Nothing in this module imports web3 / eth_account / eth_utils or opens a socket.
 
 from __future__ import annotations
 
+import logging
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
+from decimal import Decimal
+from typing import Any
 
+from polysim_polymarket.clients._account import USDC_BASE_UNITS_PER_USD
 from polysim_polymarket.errors import UserInputError
 from polysim_polymarket.models import TransactionHash, TransactionOutcome
+
+_log = logging.getLogger(__name__)
 
 # A valid-format paper placeholder transaction hash: ``0x`` + 64 hex digits, so it
 # satisfies anything expecting a well-formed transaction hash. It is a SYNTHETIC
@@ -63,6 +70,10 @@ PAPER_TRANSACTION_HASH: TransactionHash = "0x" + "00" * 31 + "01"
 # Kept as constants so the sync + async clients raise byte-identical text.
 BUILDER_NOT_SIMULATED = "Builder attribution is not simulated in PolySimulator paper mode."
 RFQ_NOT_SIMULATED = "RFQ quoting is not simulated in PolySimulator paper mode."
+COMBO_NOT_SIMULATED = (
+    "Combo positions (legs=) are not simulated in PolySimulator paper mode; "
+    "split_position / merge_positions support market positions (condition_id=)."
+)
 
 _ADDRESS_RE = re.compile(r"\A(0[xX])?[0-9a-fA-F]{40}\Z")
 
@@ -100,8 +111,16 @@ class PaperSyncTransactionHandle:
     transaction_id: str | None = None
 
     def wait(self) -> TransactionOutcome:
-        """Return the paper outcome immediately (no chain to wait on)."""
-        return paper_transaction_outcome()
+        """Return the paper outcome immediately (no chain to wait on).
+
+        ``transaction_id`` is ``None`` for a pure no-op, and the server's
+        ``operation_id`` when the call was executed by the paper API (split /
+        merge) — the same reference as the operation's ledger row.
+        """
+        return TransactionOutcome(
+            transaction_hash=self.transaction_hash,
+            transaction_id=self.transaction_id,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,8 +164,14 @@ class PaperAsyncTransactionHandle:
     transaction_id: str | None = None
 
     async def wait(self) -> TransactionOutcome:
-        """Return the paper outcome immediately (no chain to await on)."""
-        return paper_transaction_outcome()
+        """Return the paper outcome immediately (no chain to await on).
+
+        Same ``transaction_id`` rule as :meth:`PaperSyncTransactionHandle.wait`.
+        """
+        return TransactionOutcome(
+            transaction_hash=self.transaction_hash,
+            transaction_id=self.transaction_id,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -207,6 +232,94 @@ def paper_async_handle() -> PaperAsyncTransactionHandle:
 def paper_async_deprecated_handle() -> PaperAsyncDeprecatedTransactionHandle:
     """Construct a fresh paper deprecated (None-waiting) async handle."""
     return PaperAsyncDeprecatedTransactionHandle()
+
+
+# ── split / merge against the paper API ──────────────────────────────────────
+#
+# PolySimulator's backend has ``POST /v1/split`` and ``POST /v1/merge`` behind
+# its ``SIM_SPLIT_MERGE_ENABLED`` flag. ``split_position`` / ``merge_positions``
+# (market positions, ``condition_id=``) call them; when the server does not have
+# them the route is simply missing (404 ``HTTP_404``) and the methods fall back
+# to the original paper no-op, logging ONE warning per client so the caller
+# knows nothing moved. Combo positions (``legs=``) are not simulated and are
+# refused with :data:`COMBO_NOT_SIMULATED`, like builder attribution and RFQ.
+
+#: The code the paper API puts on a 404 for a path with no route.
+ROUTE_MISSING_CODE = "HTTP_404"
+
+#: Key for :func:`warn_paper_noop` (one warning per client per key).
+NOOP_SERVER_UNSUPPORTED = "server-unsupported"
+
+_NOOP_MESSAGES = {
+    NOOP_SERVER_UNSUPPORTED: (
+        "%s was accepted as a paper no-op: this PolySimulator server does not "
+        "offer paper split/merge yet (POST /v1/split and /v1/merge answer 404), "
+        "so no cash or position changed. "
+        "Further split/merge no-ops on this client are not logged."
+    ),
+}
+
+
+def usdc_amount(amount: int | str) -> str:
+    """Convert py-sdk's pUSD base units (6 decimals) to the paper API's USDC string.
+
+    ``1_500_000`` -> ``"1.5"``; ``"max"`` passes through. The server holds cash to
+    the cent and rejects anything finer (400 ``INVALID_AMOUNT``), so a base-unit
+    amount that is not a multiple of 10,000 is refused there, not rounded here.
+    """
+    if isinstance(amount, str) and amount == "max":
+        return "max"
+    value = Decimal(str(amount)) / USDC_BASE_UNITS_PER_USD
+    return format(value.normalize(), "f")
+
+
+def is_zero_amount(amount: int | str) -> bool:
+    """``amount == 0``: the collateral adapters accept it and move nothing.
+
+    The paper API refuses a zero amount, so the SDK answers it locally with the
+    same nothing-happened outcome the chain gives, without a request.
+    """
+    return not isinstance(amount, str) and not isinstance(amount, bool) and amount == 0
+
+
+def is_route_missing(exc: BaseException) -> bool:
+    """Whether an API error means "the server has no split/merge route".
+
+    That is a 404 carrying the unknown-route code (or no code at all, e.g. a
+    proxy's bare 404). A 404 with a domain code — ``MARKET_NOT_FOUND``,
+    ``WALLET_NOT_FOUND`` — is a real answer from a server that does support the
+    operation, and must reach the caller.
+    """
+    return getattr(exc, "status_code", None) == 404 and getattr(exc, "code", None) in (
+        None,
+        ROUTE_MISSING_CODE,
+    )
+
+
+def warn_paper_noop(warned: set[str], kind: str, method: str) -> None:
+    """Log the no-op warning for ``kind`` once per client (``warned`` is per client)."""
+    if kind in warned:
+        return
+    warned.add(kind)
+    _log.warning(_NOOP_MESSAGES[kind], method)
+
+
+def _operation_id(response: Any) -> str | None:
+    if isinstance(response, Mapping):
+        value = response.get("operation_id")
+        if value:
+            return str(value)
+    return None
+
+
+def server_sync_handle(response: Any) -> PaperSyncTransactionHandle:
+    """A sync handle for an operation the paper API executed (carries its id)."""
+    return PaperSyncTransactionHandle(transaction_id=_operation_id(response))
+
+
+def server_async_handle(response: Any) -> PaperAsyncTransactionHandle:
+    """The async twin of :func:`server_sync_handle`."""
+    return PaperAsyncTransactionHandle(transaction_id=_operation_id(response))
 
 
 # ── input guards (replicate py-sdk's pre-chain validation) ───────────────────

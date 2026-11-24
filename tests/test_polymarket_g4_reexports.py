@@ -37,9 +37,10 @@ G4_ROOT_NAMES = [
     # builder
     "BuilderFeeRates",
     "BuilderTrade",
-    "BuilderVolumeEntry",
-    "BuilderVolumeTimePeriod",
-    "LeaderboardTimePeriod",
+    "BuilderStanding",
+    "BuilderVolumeInterval",
+    "BuilderVolumePoint",
+    "LeaderboardWindow",
     # rfq
     "RfqCancelQuoteAck",
     "RfqCancelQuoteRejectedError",
@@ -91,7 +92,7 @@ def test_mirror_root_is_subset_of_pysdk_root_for_g4() -> None:
     """
     polymarket = pytest.importorskip("polymarket")
 
-    deliberate_divergence = {"PolyException", "PolyApiException"}
+    deliberate_divergence = {"PolyException", "PolyApiException", "NotSupportedOnPaper"}
     promoted = set(polysim_polymarket.__all__) - deliberate_divergence
     real_root = set(dir(polymarket))
     missing = promoted - real_root

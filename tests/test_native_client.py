@@ -261,13 +261,15 @@ def test_cancel_market_orders_uses_market_query_param(client, respx_mock):
     assert params == {"market": "c1"}
 
 
-def test_create_key_sends_tier_default_free(client, respx_mock):
+def test_create_key_omits_tier_by_default(client, respx_mock):
+    # No tier in the body = the server mints at the caller's entitlement. A
+    # "free" default here handed paying Pro subscribers free keys.
     route = respx_mock.post(f"{BASE_URL}/v1/keys").mock(
         return_value=httpx.Response(200, json={"key": "ps_live_new"})
     )
     client.create_key(name="bot key")
     body = route.calls.last.request.read().decode().replace(" ", "")
-    assert '"tier":"free"' in body
+    assert '"tier"' not in body
     assert '"expires_at"' not in body
 
 
@@ -299,7 +301,7 @@ def test_bootstrap_classmethod_uses_bearer_no_api_key(respx_mock):
     assert "X-API-Key" not in req.headers
     body = req.read().decode().replace(" ", "")
     assert '"name":"firstkey"' in body
-    assert '"tier":"free"' in body
+    assert '"tier"' not in body
 
 
 def test_cancel_order_delete(client, respx_mock):
@@ -718,3 +720,81 @@ async def test_async_get_spots(aclient):
     )
     spots = await aclient.get_spots()
     assert spots["prices"]["BTC"]["price"] == 64588.0
+
+
+@respx.mock
+def test_simulation_fill_and_wait(client, respx_mock):
+    fill_route = respx_mock.post(f"{BASE_URL}/v1/simulation/fill").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "vwap_fill_price": "0.4000",
+                "filled_shares": "10.0000",
+                "token_id": "tok_yes",
+                "comp_token_id": "tok_no",
+            },
+        )
+    )
+    fill = client.simulation.fill(
+        condition_id="0xabc",
+        shares="10",
+        at="2026-08-04T18:00:00Z",
+        fill_model="depth_walk",
+    )
+    assert fill["token_id"] == "tok_yes"
+    assert dict(fill_route.calls.last.request.url.params) == {}
+    body = fill_route.calls.last.request.content
+    assert b"0xabc" in body
+
+    respx_mock.get(f"{BASE_URL}/v1/simulation/coverage").mock(
+        return_value=httpx.Response(200, json={"condition_id": "0xabc", "hours_available": 1})
+    )
+    cov = client.simulation.coverage("0xabc")
+    assert cov["hours_available"] == 1
+
+    respx_mock.get(f"{BASE_URL}/v1/simulation/book").mock(
+        return_value=httpx.Response(
+            200, json={"token_id": "tok_yes", "comp_token_id": "tok_no", "asks": []}
+        )
+    )
+    book = client.simulation.book(condition_id="0xabc", at="2026-08-04T18:00:00Z")
+    assert book["comp_token_id"] == "tok_no"
+
+    create = respx_mock.post(f"{BASE_URL}/v1/simulation/backtests").mock(
+        return_value=httpx.Response(202, json={"job_id": "j1", "status": "pending"})
+    )
+    created = client.simulation.create_backtest(
+        condition_ids=["0xabc"],
+        start="2026-08-04T18:00:00Z",
+        end="2026-08-04T19:00:00Z",
+        strategy={
+            "spec_version": "1",
+            "size": "10",
+            "entry": [{"field": "price", "op": "lte", "value": "0.4"}],
+        },
+        token_ids={"0xabc": "tok_yes"},
+        idempotency_key="k1",
+    )
+    assert created["job_id"] == "j1"
+    assert create.calls.last.request.headers.get("Idempotency-Key") == "k1"
+
+    respx_mock.get(f"{BASE_URL}/v1/simulation/backtests/j1").mock(
+        return_value=httpx.Response(200, json={"job_id": "j1", "status": "completed"})
+    )
+    waited = client.simulation.wait("j1", timeout=1.0, interval=0.01)
+    assert waited["status"] == "completed"
+
+    respx_mock.get(f"{BASE_URL}/v1/simulation/backtests/j1/equity").mock(
+        return_value=httpx.Response(
+            200, json={"data": [{"ts": "t", "equity": "1"}], "next_cursor": None}
+        )
+    )
+    equity = client.simulation.list_equity("j1", limit=1)
+    assert equity["data"][0]["equity"] == "1"
+
+    cancel = respx_mock.delete(f"{BASE_URL}/v1/simulation/backtests/j1").mock(
+        return_value=httpx.Response(200, json={"job_id": "j1", "status": "cancelled"})
+    )
+    assert client.simulation.cancel_backtest("j1")["status"] == "cancelled"
+    assert cancel.called
+

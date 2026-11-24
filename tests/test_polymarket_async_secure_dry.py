@@ -146,7 +146,7 @@ def test_account_helpers_are_not_redeclared():
 
     ``async_secure`` must call ``_account.validate_asset_type`` /
     ``_account.require_nonempty`` / ``_account.adapt_balance_allowance`` /
-    ``_account.api_key_ids`` / ``_account.adapt_open_order`` /
+    ``_account.api_key_ids`` / ``_account.parse_open_order`` /
     ``_account.adapt_open_orders_page`` / ``_account.adapt_account_trades_page``
     — never inline the USD->base-unit math or the cursor->Page mapping.
     """
@@ -155,7 +155,7 @@ def test_account_helpers_are_not_redeclared():
         "_account.require_nonempty(",
         "_account.adapt_balance_allowance(",
         "_account.api_key_ids(",
-        "_account.adapt_open_order(",
+        "_account.parse_open_order(",
         "_account.adapt_open_orders_page(",
         "_account.adapt_account_trades_page(",
     ):

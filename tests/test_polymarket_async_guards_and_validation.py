@@ -26,13 +26,17 @@ from polysim_polymarket.errors import UserInputError
 MIRROR_HOST = "https://guard.async.parity.test"
 API_KEY = "ps_live_guardkey"
 
+# py-sdk 0.8.0 dropped the trailing period from both plural messages and made the
+# message name whichever keyword the caller used. See the sync twin
+# (``test_polymarket_plural_guards``) for the full rationale.
 PLURAL_TOKEN_METHODS = [
-    ("get_order_books", "token_ids must be a sequence of strings, not a single string."),
-    ("get_midpoints", "token_ids must be a sequence of strings, not a single string."),
-    ("get_spreads", "token_ids must be a sequence of strings, not a single string."),
-    ("get_last_trade_prices", "token_ids must be a sequence of strings, not a single string."),
+    ("get_order_books", "{field} must be a sequence of strings, not a single string"),
+    ("get_midpoints", "{field} must be a sequence of strings, not a single string"),
+    ("get_spreads", "{field} must be a sequence of strings, not a single string"),
+    ("get_last_trade_prices", "{field} must be a sequence of strings, not a single string"),
 ]
-EMPTY_TOKEN_MESSAGE = "token_ids must be a non-empty sequence."
+EMPTY_TOKEN_MESSAGE = "{field} must be a non-empty sequence"
+PLURAL_KEYWORDS = ["asset_ids", "token_ids"]
 
 
 @pytest.fixture
@@ -43,24 +47,43 @@ async def mirror_client():
     await c.close()
 
 
+@pytest.mark.parametrize("keyword", PLURAL_KEYWORDS)
 @pytest.mark.parametrize("method, bare_message", PLURAL_TOKEN_METHODS)
-async def test_plural_token_rejects_bare_string(mirror_client, method, bare_message):
+async def test_plural_token_rejects_bare_string(mirror_client, method, bare_message, keyword):
     with pytest.raises(UserInputError) as excinfo:
-        await getattr(mirror_client, method)(token_ids="711")
-    assert str(excinfo.value) == bare_message
+        await getattr(mirror_client, method)(**{keyword: "711"})
+    assert str(excinfo.value) == bare_message.format(field=keyword)
 
 
+@pytest.mark.parametrize("keyword", PLURAL_KEYWORDS)
 @pytest.mark.parametrize("method, _bare", PLURAL_TOKEN_METHODS)
-async def test_plural_token_rejects_bytes(mirror_client, method, _bare):
+async def test_plural_token_rejects_bytes(mirror_client, method, _bare, keyword):
     with pytest.raises(UserInputError):
-        await getattr(mirror_client, method)(token_ids=b"711")
+        await getattr(mirror_client, method)(**{keyword: b"711"})
+
+
+@pytest.mark.parametrize("keyword", PLURAL_KEYWORDS)
+@pytest.mark.parametrize("method, _bare", PLURAL_TOKEN_METHODS)
+async def test_plural_token_rejects_empty(mirror_client, method, _bare, keyword):
+    with pytest.raises(UserInputError) as excinfo:
+        await getattr(mirror_client, method)(**{keyword: []})
+    assert str(excinfo.value) == EMPTY_TOKEN_MESSAGE.format(field=keyword)
 
 
 @pytest.mark.parametrize("method, _bare", PLURAL_TOKEN_METHODS)
-async def test_plural_token_rejects_empty(mirror_client, method, _bare):
+async def test_plural_rejects_both_keywords(mirror_client, method, _bare):
+    """Passing BOTH asset_ids and token_ids is mutually exclusive (py-sdk 0.8.0)."""
     with pytest.raises(UserInputError) as excinfo:
-        await getattr(mirror_client, method)(token_ids=[])
-    assert str(excinfo.value) == EMPTY_TOKEN_MESSAGE
+        await getattr(mirror_client, method)(asset_ids=["a"], token_ids=["b"])
+    assert str(excinfo.value) == "asset_ids and token_ids are mutually exclusive"
+
+
+@pytest.mark.parametrize("method, _bare", PLURAL_TOKEN_METHODS)
+async def test_plural_rejects_neither_keyword(mirror_client, method, _bare):
+    """Passing NEITHER asset_ids nor token_ids raises py-sdk 0.8.0's message."""
+    with pytest.raises(UserInputError) as excinfo:
+        await getattr(mirror_client, method)()
+    assert str(excinfo.value) == "Provide exactly one of asset_ids or token_ids"
 
 
 async def test_get_prices_rejects_bare_string(mirror_client):
@@ -116,10 +139,39 @@ async def test_singular_read_rejects_empty_token_id(mirror_client, method, extra
 
 @pytest.mark.parametrize("method, extra", _SINGULAR_EMPTY_TOKEN_READS)
 async def test_singular_read_rejects_non_string_token_id(mirror_client, method, extra):
-    """A non-string ``token_id`` raises py-sdk's type message before any read."""
+    """A non-string ``token_id`` raises py-sdk's type message before any read.
+
+    ``None`` now means "not supplied" (py-sdk 0.8.0 defaults both ids to
+    ``None``), so the wrong-type probe uses an ``int``. The not-supplied case is
+    :func:`test_singular_read_rejects_neither_keyword`.
+    """
     with pytest.raises(UserInputError) as excinfo:
-        await getattr(mirror_client, method)(token_id=None, **extra)  # type: ignore[arg-type]
-    assert str(excinfo.value) == "token_id must be a string, got NoneType."
+        await getattr(mirror_client, method)(token_id=123, **extra)  # type: ignore[arg-type]
+    assert str(excinfo.value) == "token_id must be a string, got int."
+
+
+@pytest.mark.parametrize("method, extra", _SINGULAR_EMPTY_TOKEN_READS)
+async def test_singular_read_rejects_non_string_asset_id(mirror_client, method, extra):
+    """The canonical ``asset_id`` keyword names ITSELF in the type message."""
+    with pytest.raises(UserInputError) as excinfo:
+        await getattr(mirror_client, method)(asset_id=123, **extra)  # type: ignore[arg-type]
+    assert str(excinfo.value) == "asset_id must be a string, got int."
+
+
+@pytest.mark.parametrize("method, extra", _SINGULAR_EMPTY_TOKEN_READS)
+async def test_singular_read_rejects_neither_keyword(mirror_client, method, extra):
+    """Supplying neither id raises py-sdk 0.8.0's "provide exactly one" message."""
+    with pytest.raises(UserInputError) as excinfo:
+        await getattr(mirror_client, method)(**extra)
+    assert str(excinfo.value) == "Provide exactly one of asset_id or token_id"
+
+
+@pytest.mark.parametrize("method, extra", _SINGULAR_EMPTY_TOKEN_READS)
+async def test_singular_read_rejects_both_keywords(mirror_client, method, extra):
+    """Supplying BOTH ids is mutually exclusive (py-sdk 0.8.0)."""
+    with pytest.raises(UserInputError) as excinfo:
+        await getattr(mirror_client, method)(asset_id="711", token_id="711", **extra)
+    assert str(excinfo.value) == "asset_id and token_id are mutually exclusive"
 
 
 async def test_get_price_validates_token_id_before_side(mirror_client):
@@ -174,23 +226,28 @@ async def test_price_history_rejects_negative_start_ts(mirror_client):
 # ── parity against the real py-sdk async client ─────────────────────────────
 
 
+@pytest.mark.parametrize("keyword", PLURAL_KEYWORDS)
 @pytest.mark.parametrize("method, bare_message", PLURAL_TOKEN_METHODS)
-async def test_plural_bare_string_matches_real_async_sdk(mirror_client, method, bare_message):
+async def test_plural_bare_string_matches_real_async_sdk(
+    mirror_client, method, bare_message, keyword
+):
     """The async mirror raises the SAME UserInputError type + message as the real
     async py-sdk client."""
     polymarket = pytest.importorskip("polymarket")
     real = polymarket.clients.async_public.AsyncPublicClient()
     try:
         with pytest.raises(Exception) as real_exc:
-            await getattr(real, method)(token_ids="711")
+            await getattr(real, method)(**{keyword: "711"})
         with pytest.raises(Exception) as mirror_exc:
-            await getattr(mirror_client, method)(token_ids="711")
+            await getattr(mirror_client, method)(**{keyword: "711"})
         assert (
             type(real_exc.value).__name__
             == type(mirror_exc.value).__name__
             == "UserInputError"
         )
-        assert str(real_exc.value) == str(mirror_exc.value) == bare_message
+        assert (
+            str(real_exc.value) == str(mirror_exc.value) == bare_message.format(field=keyword)
+        )
     finally:
         await real.close()
 

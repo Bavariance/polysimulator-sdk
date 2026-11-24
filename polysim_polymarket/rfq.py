@@ -29,7 +29,7 @@ from types import TracebackType
 from typing import Any, Literal, Protocol, TypeAlias, runtime_checkable
 
 from polysim_polymarket.clients._onchain import RFQ_NOT_SIMULATED
-from polysim_polymarket.errors import PolyException
+from polysim_polymarket.errors import NotSupportedOnPaper, PolyException
 
 
 class StrEnum(str, Enum):
@@ -85,6 +85,69 @@ class RfqExecutionStatus(StrEnum):
     FAILED = "FAILED"
 
 
+class ComboAcceptFailureReason(StrEnum):
+    """Why a combo-RFQ quote acceptance failed. Mirrors py-sdk 0.6.0's
+    ``polymarket.rfq.ComboAcceptFailureReason`` (requester-side Combo RFQ)."""
+
+    MAKER_DECLINED = "MAKER_DECLINED"
+    ACCEPTANCE_WINDOW_EXPIRED = "ACCEPTANCE_WINDOW_EXPIRED"
+    EXECUTION_FAILED = "EXECUTION_FAILED"
+
+
+class ComboQuoteUnavailableReason(StrEnum):
+    """Why no combo-RFQ quote was available. Mirrors py-sdk 0.6.0's
+    ``polymarket.rfq.ComboQuoteUnavailableReason``."""
+
+    NO_QUOTES = "NO_QUOTES"
+    SIZE_TOO_LARGE = "SIZE_TOO_LARGE"
+
+
+class RfqRejectionCode(StrEnum):
+    """Machine-readable reason a combo-RFQ request/acceptance was rejected.
+
+    Mirrors py-sdk 0.6.0's ``polymarket.rfq.RfqRejectionCode`` — the closed set
+    :class:`RfqRequestRejectedError` narrows on.
+    """
+
+    INVALID_JSON = "INVALID_JSON"
+    INVALID_MESSAGE = "INVALID_MESSAGE"
+    INVALID_ROLE = "INVALID_ROLE"
+    UNAUTHORIZED_ROLE = "UNAUTHORIZED_ROLE"
+    UNAUTHENTICATED = "UNAUTHENTICATED"
+    ADDRESS_MISMATCH = "ADDRESS_MISMATCH"
+    INVALID_RFQ = "INVALID_RFQ"
+    CONTRADICTORY_LEGS = "CONTRADICTORY_LEGS"
+    LEG_METADATA_UNAVAILABLE = "LEG_METADATA_UNAVAILABLE"
+    INVALID_ACCEPTANCE = "INVALID_ACCEPTANCE"
+    INVALID_QUOTE = "INVALID_QUOTE"
+    INVALID_SIGNATURE = "INVALID_SIGNATURE"
+    INVALID_IDENTITY = "INVALID_IDENTITY"
+    UNKNOWN_RFQ = "UNKNOWN_RFQ"
+    EXPIRED_RFQ = "EXPIRED_RFQ"
+    INVALID_RFQ_STATE = "INVALID_RFQ_STATE"
+    QUOTE_MISMATCH = "QUOTE_MISMATCH"
+    SUBMISSION_WINDOW_CLOSED = "SUBMISSION_WINDOW_CLOSED"
+    SERVICE_UNAVAILABLE = "SERVICE_UNAVAILABLE"
+    PRE_EXECUTION_BALANCE_RESERVATION_FAILED = "PRE_EXECUTION_BALANCE_RESERVATION_FAILED"
+    BALANCE_VALIDATION_FAILED = "BALANCE_VALIDATION_FAILED"
+    ALLOWANCE_VALIDATION_FAILED = "ALLOWANCE_VALIDATION_FAILED"
+    TRADE_SUBMISSION_FAILED = "TRADE_SUBMISSION_FAILED"
+    REQUEST_FAILED = "REQUEST_FAILED"
+
+
+class RfqStatus(StrEnum):
+    """Lifecycle status of a combo RFQ. Mirrors py-sdk 0.6.0's
+    ``polymarket.rfq.RfqStatus`` (returned by ``fetch_rfq_status``)."""
+
+    AWAITING_REQUESTER_ACCEPTANCE = "AWAITING_REQUESTER_ACCEPTANCE"
+    AWAITING_MAKER_CONFIRMATION = "AWAITING_MAKER_CONFIRMATION"
+    EXECUTING = "EXECUTING"
+    FILLED = "FILLED"
+    FAILED = "FAILED"
+    EXPIRED = "EXPIRED"
+    CANCELED = "CANCELED"
+
+
 class RfqErrorCode(StrEnum):
     ADDRESS_MISMATCH = "ADDRESS_MISMATCH"
     ALLOWANCE_VALIDATION_FAILED = "ALLOWANCE_VALIDATION_FAILED"
@@ -116,6 +179,40 @@ class RfqErrorCode(StrEnum):
     UNAUTHENTICATED = "UNAUTHENTICATED"
     UNAUTHORIZED_ROLE = "UNAUTHORIZED_ROLE"
     UNKNOWN_RFQ = "UNKNOWN_RFQ"
+    # New in py-sdk 0.7.1: granular Combo RFQ quote / signed-order validation
+    # errors, added alongside the requester-side Combo RFQ flow (v0.6.0+).
+    INVALID_ORDER_SIDE = "INVALID_ORDER_SIDE"
+    INVALID_SIGNATURE_TYPE = "INVALID_SIGNATURE_TYPE"
+    MAKER_DECLINED = "MAKER_DECLINED"
+    MAKER_QUOTE_LIMITED = "MAKER_QUOTE_LIMITED"
+    MISSING_MAKER_ADDRESS_IN_QUOTE = "MISSING_MAKER_ADDRESS_IN_QUOTE"
+    MISSING_MAKER_AMOUNT_IN_SIGNED_ORDER = "MISSING_MAKER_AMOUNT_IN_SIGNED_ORDER"
+    MISSING_MAKER_IN_SIGNED_ORDER = "MISSING_MAKER_IN_SIGNED_ORDER"
+    MISSING_QUOTE_ID = "MISSING_QUOTE_ID"
+    MISSING_RFQ_ID = "MISSING_RFQ_ID"
+    MISSING_SALT_IN_SIGNED_ORDER = "MISSING_SALT_IN_SIGNED_ORDER"
+    MISSING_SIGNATURE_IN_SIGNED_ORDER = "MISSING_SIGNATURE_IN_SIGNED_ORDER"
+    MISSING_SIGNER_ADDRESS_IN_QUOTE = "MISSING_SIGNER_ADDRESS_IN_QUOTE"
+    MISSING_SIGNER_IN_SIGNED_ORDER = "MISSING_SIGNER_IN_SIGNED_ORDER"
+    MISSING_TAKER_AMOUNT_IN_SIGNED_ORDER = "MISSING_TAKER_AMOUNT_IN_SIGNED_ORDER"
+    MISSING_TIMESTAMP_IN_SIGNED_ORDER = "MISSING_TIMESTAMP_IN_SIGNED_ORDER"
+    MISSING_TOKEN_ID_IN_SIGNED_ORDER = "MISSING_TOKEN_ID_IN_SIGNED_ORDER"
+    NO_QUOTES = "NO_QUOTES"
+    ORDER_SIDE_OR_TOKEN_DOES_NOT_MATCH_REQUEST = "ORDER_SIDE_OR_TOKEN_DOES_NOT_MATCH_REQUEST"
+    PRICE_E6_NOT_POSITIVE = "PRICE_E6_NOT_POSITIVE"
+    QUOTED_PRICE_ABOVE_SAFETY_THRESHOLD = "QUOTED_PRICE_ABOVE_SAFETY_THRESHOLD"
+    QUOTED_PRICE_OUT_OF_RANGE = "QUOTED_PRICE_OUT_OF_RANGE"
+    SIGNED_ORDER_MAKER_AMOUNT_NOT_POSITIVE = "SIGNED_ORDER_MAKER_AMOUNT_NOT_POSITIVE"
+    SIGNED_ORDER_MAKER_DOES_NOT_MATCH_AUTH = "SIGNED_ORDER_MAKER_DOES_NOT_MATCH_AUTH"
+    SIGNED_ORDER_PRICE_WORSE_THAN_QUOTE = "SIGNED_ORDER_PRICE_WORSE_THAN_QUOTE"
+    SIGNED_ORDER_SIGNATURE_TYPE_DOES_NOT_MATCH_AUTH = (
+        "SIGNED_ORDER_SIGNATURE_TYPE_DOES_NOT_MATCH_AUTH"
+    )
+    SIGNED_ORDER_SIGNER_DOES_NOT_MATCH_AUTH = "SIGNED_ORDER_SIGNER_DOES_NOT_MATCH_AUTH"
+    SIGNED_ORDER_SIZE_DOES_NOT_COVER_QUOTE = "SIGNED_ORDER_SIZE_DOES_NOT_COVER_QUOTE"
+    SIGNED_ORDER_TAKER_AMOUNT_NOT_POSITIVE = "SIGNED_ORDER_TAKER_AMOUNT_NOT_POSITIVE"
+    SIZE_E6_NOT_POSITIVE = "SIZE_E6_NOT_POSITIVE"
+    SIZE_TOO_LARGE = "SIZE_TOO_LARGE"
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -140,6 +237,87 @@ class RfqCancelQuoteAck:
 class RfqConfirmationAck:
     rfq_id: RfqId
     quote_id: RfqQuoteId
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RfqErrorDetail:
+    """A structured RFQ error payload. Mirrors py-sdk 0.6.0's
+    ``polymarket.rfq.RfqErrorDetail`` — codes outside :class:`RfqErrorCode` /
+    :class:`RfqRejectionCode` are carried as plain strings."""
+
+    code: RfqErrorCode | RfqRejectionCode | str
+    message: str
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ComboQuote:
+    """A quoted price for a requested combo RFQ. Mirrors py-sdk 0.6.0's
+    ``polymarket.rfq.ComboQuote`` (a pydantic model there; a plain frozen
+    dataclass here, consistent with the rest of this module's RFQ *types* — no
+    parity gate compares its field set, since py-sdk's own type isn't a
+    dataclass either).
+    """
+
+    rfq_id: RfqId
+    quote_id: RfqQuoteId
+    builder_code: str
+    direction: RfqDirection
+    position_id: str
+    blended_price: Decimal
+    maker_amount: Decimal
+    taker_amount: Decimal
+    total_required: Decimal
+    expires_at: int
+    net_receive: Decimal | None = None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ComboQuoteResult:
+    """The result of requesting a combo RFQ quote. Mirrors py-sdk 0.6.0's
+    ``polymarket.rfq.ComboQuoteResult`` (``request_combo_quote``'s return type —
+    NOT simulated on paper, see the module docstring)."""
+
+    rfq_id: RfqId
+    quote: ComboQuote | None
+    reason: ComboQuoteUnavailableReason | None = None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ComboQuoteAcceptance:
+    """The result of accepting a combo RFQ quote. Mirrors py-sdk 0.6.0's
+    ``polymarket.rfq.ComboQuoteAcceptance`` (``accept_combo_quote``'s return
+    type — NOT simulated on paper)."""
+
+    rfq_id: RfqId
+    status: Literal["executing", "failed"]
+    taker_order_hash: str | None = None
+    reason: ComboAcceptFailureReason | None = None
+    error: RfqErrorDetail | None = None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RfqStatusResult:
+    """A combo RFQ's current status. Mirrors py-sdk 0.6.0's
+    ``polymarket.rfq.RfqStatusResult`` (``fetch_rfq_status``'s return type —
+    NOT simulated on paper)."""
+
+    rfq_id: RfqId
+    status: RfqStatus | RfqExecutionStatus
+    taker_order_hash: str | None = None
+    tx_hash: str | None = None
+    error: RfqErrorDetail | None = None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ComboFillResult:
+    """The terminal outcome of an accepted combo RFQ. Mirrors py-sdk 0.6.0's
+    ``polymarket.rfq.ComboFillResult`` (``wait_for_combo_fill``'s return type —
+    NOT simulated on paper)."""
+
+    rfq_id: RfqId
+    status: Literal[RfqStatus.FILLED, RfqStatus.FAILED, RfqStatus.EXPIRED, RfqStatus.CANCELED]
+    tx_hash: str | None = None
+    error: RfqErrorDetail | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -203,7 +381,7 @@ class RfqQuoteRequestEvent:
         source: RfqQuoteSource | str = RfqQuoteSource.COLLATERAL,
     ) -> RfqQuoteReference:
         """Submit a quote — NOT simulated on paper (raises NotImplementedError)."""
-        raise NotImplementedError(RFQ_NOT_SIMULATED)
+        raise NotSupportedOnPaper("RfqQuoteRequestEvent.quote", RFQ_NOT_SIMULATED)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -233,11 +411,11 @@ class RfqConfirmationRequestEvent:
 
     async def confirm(self) -> RfqConfirmationAck:
         """Confirm a quote — NOT simulated on paper (raises NotImplementedError)."""
-        raise NotImplementedError(RFQ_NOT_SIMULATED)
+        raise NotSupportedOnPaper("RfqConfirmationRequestEvent.confirm", RFQ_NOT_SIMULATED)
 
     async def decline(self) -> RfqConfirmationAck:
         """Decline a quote — NOT simulated on paper (raises NotImplementedError)."""
-        raise NotImplementedError(RFQ_NOT_SIMULATED)
+        raise NotSupportedOnPaper("RfqConfirmationRequestEvent.decline", RFQ_NOT_SIMULATED)
 
 
 RfqEvent = (
@@ -304,6 +482,35 @@ class RfqConfirmationRejectedError(PolyException):
         self.error_id = error_id
 
 
+class RfqRequestRejectedError(PolyException):
+    """A combo-RFQ request or acceptance was rejected. Mirrors py-sdk 0.6.0's
+    ``polymarket.rfq.RfqRequestRejectedError`` (raised by the requester-side
+    Combo RFQ actions — NOT simulated on paper, see the module docstring).
+
+    ``code`` distinguishes permanent input problems (``INVALID_RFQ``,
+    ``CONTRADICTORY_LEGS``) from transient conditions
+    (``LEG_METADATA_UNAVAILABLE``) that may be retried. Codes not enumerated in
+    :class:`RfqRejectionCode` are carried as plain strings. Unlike py-sdk (which
+    subclasses its ``PolymarketError`` -> ``RequestRejectedError`` chain), this
+    subclasses the shared :class:`~polysim_polymarket.errors.PolyException`
+    base — the mirror's one deliberate error-tree divergence (see the module
+    docstring).
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status: int,
+        code: RfqRejectionCode | str | None = None,
+        retry_after: float | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.retry_after = retry_after
+
+
 @runtime_checkable
 class RfqSession(Protocol):
     """An RFQ maker session. Mirrors ``polymarket.rfq.RfqSession`` (a Protocol).
@@ -342,6 +549,12 @@ class RfqSession(Protocol):
 
 
 __all__ = [
+    "ComboAcceptFailureReason",
+    "ComboFillResult",
+    "ComboQuote",
+    "ComboQuoteAcceptance",
+    "ComboQuoteResult",
+    "ComboQuoteUnavailableReason",
     "RfqCancelQuoteAck",
     "RfqCancelQuoteRejectedError",
     "RfqConfirmationAck",
@@ -350,6 +563,7 @@ __all__ = [
     "RfqConfirmationRequestEvent",
     "RfqDirection",
     "RfqErrorCode",
+    "RfqErrorDetail",
     "RfqEvent",
     "RfqExecutionStatus",
     "RfqExecutionUpdateEvent",
@@ -359,10 +573,14 @@ __all__ = [
     "RfqQuoteRejectedError",
     "RfqQuoteRequestEvent",
     "RfqQuoteSource",
+    "RfqRejectionCode",
+    "RfqRequestRejectedError",
     "RfqRequestedSize",
     "RfqRequestedSizeUnit",
     "RfqRequestorPublicId",
     "RfqSession",
     "RfqSide",
+    "RfqStatus",
+    "RfqStatusResult",
     "RfqTradeEvent",
 ]

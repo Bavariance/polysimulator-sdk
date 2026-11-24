@@ -134,10 +134,48 @@ def test_singular_read_rejects_empty_token_id(public_client, method, extra):
 
 @pytest.mark.parametrize("method, extra", _SINGULAR_EMPTY_TOKEN_READS)
 def test_singular_read_rejects_non_string_token_id(public_client, method, extra):
-    """A non-string ``token_id`` raises py-sdk's type message before any read."""
+    """A non-string ``token_id`` raises py-sdk's type message before any read.
+
+    ``None`` is deliberately NOT the probe here: since py-sdk 0.8.0 both
+    ``asset_id`` and ``token_id`` default to ``None``, so ``token_id=None`` means
+    "not supplied" rather than "supplied as the wrong type". That case is covered
+    by :func:`test_singular_read_rejects_neither_keyword` below.
+    """
     with pytest.raises(UserInputError) as excinfo:
-        getattr(public_client, method)(token_id=None, **extra)  # type: ignore[arg-type]
-    assert str(excinfo.value) == "token_id must be a string, got NoneType."
+        getattr(public_client, method)(token_id=123, **extra)  # type: ignore[arg-type]
+    assert str(excinfo.value) == "token_id must be a string, got int."
+
+
+@pytest.mark.parametrize("method, extra", _SINGULAR_EMPTY_TOKEN_READS)
+def test_singular_read_rejects_non_string_asset_id(public_client, method, extra):
+    """The canonical ``asset_id`` keyword names ITSELF in the type message."""
+    with pytest.raises(UserInputError) as excinfo:
+        getattr(public_client, method)(asset_id=123, **extra)  # type: ignore[arg-type]
+    assert str(excinfo.value) == "asset_id must be a string, got int."
+
+
+@pytest.mark.parametrize("method, extra", _SINGULAR_EMPTY_TOKEN_READS)
+def test_singular_read_rejects_empty_asset_id(public_client, method, extra):
+    """An empty ``asset_id`` is rejected under its own name."""
+    with pytest.raises(UserInputError) as excinfo:
+        getattr(public_client, method)(asset_id="", **extra)
+    assert str(excinfo.value) == "asset_id is required"
+
+
+@pytest.mark.parametrize("method, extra", _SINGULAR_EMPTY_TOKEN_READS)
+def test_singular_read_rejects_neither_keyword(public_client, method, extra):
+    """Supplying neither id raises py-sdk 0.8.0's "provide exactly one" message."""
+    with pytest.raises(UserInputError) as excinfo:
+        getattr(public_client, method)(**extra)
+    assert str(excinfo.value) == "Provide exactly one of asset_id or token_id"
+
+
+@pytest.mark.parametrize("method, extra", _SINGULAR_EMPTY_TOKEN_READS)
+def test_singular_read_rejects_both_keywords(public_client, method, extra):
+    """Supplying BOTH ids is mutually exclusive (py-sdk 0.8.0)."""
+    with pytest.raises(UserInputError) as excinfo:
+        getattr(public_client, method)(asset_id="711", token_id="711", **extra)
+    assert str(excinfo.value) == "asset_id and token_id are mutually exclusive"
 
 
 def test_get_price_validates_token_id_before_side(public_client):
@@ -283,16 +321,13 @@ def test_singular_empty_token_matches_real_sdk(method, builder, extra):
     assert str(real_exc.value) == str(mirror_exc.value) == "token_id is required"
 
 
-@pytest.mark.parametrize("payload", [[], "x", {"history": "notalist"}, {"nohistory": 1}])
-def test_price_history_malformed_matches_real_sdk(payload):
-    """The malformed-history error message matches py-sdk's ``parse_price_history``."""
-    pytest.importorskip("polymarket")
-    from polymarket._internal.actions import clob as real_clob
-
-    with pytest.raises(Exception) as real_exc:
-        real_clob.parse_price_history(payload)
-
-    client = PublicClient(host=BASE_URL, api_key=API_KEY)
+@pytest.mark.parametrize(
+    "payload",
+    [[], "x", {"history": "notalist"}, {"nohistory": 1}, {"history": [{"t": "x", "p": 0.5}]}],
+)
+def test_list_price_history_malformed_payload_raises(payload):
+    """A malformed ``/v1/prices-history`` body is ``UnexpectedResponseError``, never empty."""
+    client = PublicClient(host=BASE_URL, api_key="ps_live_test")
     client._client._transport._floor_interval = 0.0
     try:
         import respx as _respx
@@ -302,13 +337,9 @@ def test_price_history_malformed_matches_real_sdk(payload):
                 return_value=httpx.Response(200, json=payload)
             )
             with pytest.raises(Exception) as mirror_exc:
-                client.get_price_history(token_id="711")
+                client.list_price_history(asset_id="711", interval="1d").first_page()
     finally:
         client.close()
 
-    assert (
-        type(real_exc.value).__name__
-        == type(mirror_exc.value).__name__
-        == "UnexpectedResponseError"
-    )
-    assert str(real_exc.value) == str(mirror_exc.value)
+    assert type(mirror_exc.value).__name__ == "UnexpectedResponseError"
+    assert str(mirror_exc.value) == "price history response did not match expected shape"

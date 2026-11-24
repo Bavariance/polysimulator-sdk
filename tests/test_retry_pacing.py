@@ -21,6 +21,9 @@ API_KEY = "ps_live_testkey"
 def sleeps(monkeypatch):
     recorded: list[float] = []
     monkeypatch.setattr(http_core.time, "sleep", lambda s: recorded.append(s))
+    # Pin the retry jitter to 0 so the recorded waits are the exact
+    # un-jittered values (rand=0 shortens nothing and adds nothing).
+    monkeypatch.setattr(http_core.random, "random", lambda: 0.0)
     return recorded
 
 

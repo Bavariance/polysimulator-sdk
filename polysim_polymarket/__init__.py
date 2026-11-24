@@ -10,8 +10,14 @@ Polymarket ships an official unified Python SDK published to PyPI as
 2. run the **same code** on real Polymarket by swapping only three things:
 
    * the import prefix — ``polysim_polymarket`` -> ``polymarket``
-   * the host — point the client at ``https://clob.polymarket.com`` (via the
-     real ``Environment``) instead of PolySimulator's ``api.polysimulator.com``
+   * the host — swap in ``polymarket.PRODUCTION`` (the only ``Environment``
+     real py-sdk 0.7.1 offers — it is opaque and not publicly constructible,
+     see :mod:`polysim_polymarket.environments`), which points the client at
+     ``https://clob.polymarket.com`` instead of PolySimulator's
+     ``api.polysimulator.com``. For PAPER testing against a non-default host
+     (a local test server, a staging PolySimulator deployment), use the
+     ``host=`` keyword every client constructor accepts instead — it has no
+     dependency on ``Environment`` and is always available
    * the auth — supply real Polymarket credentials instead of a ``ps_live_*``
      PolySimulator API key
 
@@ -23,7 +29,10 @@ This ships the full mirrored surface: sync + async ``PublicClient`` /
 ``SecureClient`` covering CLOB market-data reads, account/auth, and the trading
 write surface, plus on-chain paper no-ops, rewards/builder/RFQ stubs, and the
 core realtime streams (``market`` / ``user`` / ``crypto_prices``) — a paper-mode
-mirror of ``polymarket-client`` ``0.1.0b13``, returning typed pydantic models.
+mirror of ``polymarket-client`` ``0.20.1``, returning typed pydantic models.
+Every public ``polymarket-client`` method exists here with the same name and
+parameters; the ones PolySimulator cannot serve raise
+:class:`~polysim_polymarket.errors.NotSupportedOnPaper` (see ``PARITY.md``).
 """
 
 from __future__ import annotations
@@ -36,8 +45,11 @@ from polysim_polymarket.clients.secure import SecureClient
 from polysim_polymarket.environments import PRODUCTION, Environment
 from polysim_polymarket.errors import (
     InsufficientLiquidityError,
+    NotSupportedOnPaper,
+    OrderHeartbeatMismatchError,
     PolyApiException,
     PolyException,
+    RequestRejectedError,
     UnexpectedResponseError,
     UserInputError,
 )
@@ -47,19 +59,23 @@ from polysim_polymarket.models import (
     AssetType,
     BalanceAllowance,
     BuilderFeeRates,
+    BuilderStanding,
     BuilderTrade,
-    BuilderVolumeEntry,
-    BuilderVolumeTimePeriod,
+    BuilderVolumeInterval,
+    BuilderVolumePoint,
     CancelOrdersResponse,
     ClobTrade,
     CurrentReward,
     CurrentRewardConfig,
     EarningBreakdown,
     LastTradePrice,
+    LastTradePriceForAsset,
     LastTradePriceForToken,
-    LeaderboardTimePeriod,
+    LeaderboardWindow,
     MakerOrder,
     Market,
+    MarketClarification,
+    MarketClarificationState,
     MarketOrderType,
     MarketReward,
     MarketRewardConfig,
@@ -68,6 +84,7 @@ from polysim_polymarket.models import (
     OpenOrder,
     OrderBook,
     OrderBookLevel,
+    OrderHeartbeat,
     OrderPostStatus,
     OrderResponse,
     OrderResponseErrorCode,
@@ -89,6 +106,12 @@ from polysim_polymarket.models import (
 )
 from polysim_polymarket.pagination import AsyncPaginator, Page, Paginator
 from polysim_polymarket.rfq import (
+    ComboAcceptFailureReason,
+    ComboFillResult,
+    ComboQuote,
+    ComboQuoteAcceptance,
+    ComboQuoteResult,
+    ComboQuoteUnavailableReason,
     RfqCancelQuoteAck,
     RfqCancelQuoteRejectedError,
     RfqConfirmationAck,
@@ -97,6 +120,7 @@ from polysim_polymarket.rfq import (
     RfqConfirmationRequestEvent,
     RfqDirection,
     RfqErrorCode,
+    RfqErrorDetail,
     RfqEvent,
     RfqExecutionStatus,
     RfqExecutionUpdateEvent,
@@ -106,14 +130,45 @@ from polysim_polymarket.rfq import (
     RfqQuoteRejectedError,
     RfqQuoteRequestEvent,
     RfqQuoteSource,
+    RfqRejectionCode,
     RfqRequestedSize,
     RfqRequestedSizeUnit,
     RfqRequestorPublicId,
+    RfqRequestRejectedError,
     RfqSession,
     RfqSide,
+    RfqStatus,
+    RfqStatusResult,
     RfqTradeEvent,
 )
 from polysim_sdk import __version__
+
+# Names py-sdk removed in 0.10.0. They stay importable from the package root for
+# one minor version (removed in polysim_polymarket 0.9.0) but are no longer in
+# ``__all__``: the root must stay a subset of ``polymarket``'s root.
+_DEPRECATED_ROOT_NAMES = {
+    "BuilderVolumeEntry": "BuilderVolumePoint",
+    "BuilderVolumeTimePeriod": "BuilderVolumeInterval",
+    "LeaderboardTimePeriod": "LeaderboardWindow",
+}
+
+
+def __getattr__(name: str) -> object:
+    replacement = _DEPRECATED_ROOT_NAMES.get(name)
+    if replacement is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    import warnings
+
+    from polysim_polymarket import models as _models
+
+    warnings.warn(
+        f"polysim_polymarket.{name} is deprecated (polymarket-client removed it in "
+        f"0.10.0); use {replacement}. It will be removed in polysim_polymarket 0.9.0.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return getattr(_models, name)
+
 
 # py-sdk exports ``SyncTransactionHandle`` (a ``TypeAlias`` for the
 # gasless|EOA sync-handle union) off its root; a ported bot type-hints
@@ -146,10 +201,13 @@ from polysim_sdk import __version__
 # the same names: ``TransactionOutcome`` / ``TransactionHash`` /
 # ``SyncTransactionHandle`` (the on-chain return surface), the reward types
 # (``CurrentReward`` & co + the ``RewardsPercentages`` dict alias), the builder
-# types (``BuilderFeeRates`` / ``BuilderTrade`` / ``BuilderVolumeEntry`` /
-# ``BuilderVolumeTimePeriod``), the ``LeaderboardTimePeriod`` alias
-# (``list_builder_leaderboard``'s ``time_period`` annotation), and the ``Rfq*``
-# types py-sdk re-exports at root.
+# types (``BuilderFeeRates`` / ``BuilderTrade`` / ``BuilderStanding`` /
+# ``BuilderVolumePoint`` and the ``BuilderVolumeInterval`` / ``LeaderboardWindow``
+# aliases of py-sdk 0.10.0+), and the ``Rfq*`` types py-sdk re-exports at root.
+# The 0.20 sync adds ``OrderHeartbeat`` / ``OrderHeartbeatMismatchError``
+# (``send_order_heartbeat``) and the PolySimulator-only ``NotSupportedOnPaper``,
+# the error every method PolySimulator cannot serve raises (allow-listed in the
+# re-export subset test as the second deliberate divergence).
 # Each is verified present on py-sdk's root by the re-export subset test.
 __all__ = [
     "PRODUCTION",
@@ -162,29 +220,42 @@ __all__ = [
     "AsyncSecureClient",
     "BalanceAllowance",
     "BuilderFeeRates",
+    "BuilderStanding",
     "BuilderTrade",
-    "BuilderVolumeEntry",
-    "BuilderVolumeTimePeriod",
+    "BuilderVolumeInterval",
+    "BuilderVolumePoint",
     "CancelOrdersResponse",
     "ClobTrade",
+    "ComboAcceptFailureReason",
+    "ComboFillResult",
+    "ComboQuote",
+    "ComboQuoteAcceptance",
+    "ComboQuoteResult",
+    "ComboQuoteUnavailableReason",
     "CurrentReward",
     "CurrentRewardConfig",
     "EarningBreakdown",
     "Environment",
     "InsufficientLiquidityError",
     "LastTradePrice",
+    "LastTradePriceForAsset",
     "LastTradePriceForToken",
-    "LeaderboardTimePeriod",
+    "LeaderboardWindow",
     "MakerOrder",
     "Market",
+    "MarketClarification",
+    "MarketClarificationState",
     "MarketOrderType",
     "MarketReward",
     "MarketRewardConfig",
     "MarketRewardToken",
+    "NotSupportedOnPaper",
     "Notification",
     "OpenOrder",
     "OrderBook",
     "OrderBookLevel",
+    "OrderHeartbeat",
+    "OrderHeartbeatMismatchError",
     "OrderPostStatus",
     "OrderResponse",
     "OrderResponseErrorCode",
@@ -199,6 +270,7 @@ __all__ = [
     "PriceRequest",
     "PublicClient",
     "RejectedOrder",
+    "RequestRejectedError",
     "RewardsPercentages",
     "RfqCancelQuoteAck",
     "RfqCancelQuoteRejectedError",
@@ -208,6 +280,7 @@ __all__ = [
     "RfqConfirmationRequestEvent",
     "RfqDirection",
     "RfqErrorCode",
+    "RfqErrorDetail",
     "RfqEvent",
     "RfqExecutionStatus",
     "RfqExecutionUpdateEvent",
@@ -217,11 +290,15 @@ __all__ = [
     "RfqQuoteRejectedError",
     "RfqQuoteRequestEvent",
     "RfqQuoteSource",
+    "RfqRejectionCode",
+    "RfqRequestRejectedError",
     "RfqRequestedSize",
     "RfqRequestedSizeUnit",
     "RfqRequestorPublicId",
     "RfqSession",
     "RfqSide",
+    "RfqStatus",
+    "RfqStatusResult",
     "RfqTradeEvent",
     "SecureClient",
     "SignedOrder",

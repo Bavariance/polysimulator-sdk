@@ -32,9 +32,9 @@ _CRYPTO_PRICES_TOPICS: frozenset[str] = frozenset(
 CryptoPricesTopic = Literal["prices.crypto.binance", "prices.crypto.chainlink"]
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@dataclass(frozen=True, slots=True, kw_only=True, init=False)
 class MarketSpec:
-    """Subscribe to realtime market updates for one or more token ids.
+    """Subscribe to realtime market updates for one or more CLOB asset IDs.
 
     Set ``custom_feature_enabled=True`` to additionally receive
     ``MarketBestBidAskEvent``, ``NewMarketEvent``, and ``MarketResolvedEvent``.
@@ -43,29 +43,60 @@ class MarketSpec:
     events are **not emitted** by the paper stream — the flag is accepted for
     py-sdk parity but only ``book`` / ``price_change`` / ``last_trade_price``
     events arrive. See the adapter module for the seam.
+
+    py-sdk 0.8.0 renamed ``token_ids`` to ``asset_ids`` and replaced the
+    ``__post_init__`` validation with an explicit ``__init__`` that accepts
+    **exactly one** of the two (they are mutually exclusive). ``token_ids``
+    survives as a read-only deprecated property, so an existing bot that
+    constructs ``MarketSpec(token_ids=[...])`` and later reads ``spec.token_ids``
+    keeps working unchanged.
+
+    The error strings below are upstream's verbatim — note they always name
+    ``asset_id`` / ``asset_ids`` for the element and empty-sequence cases even
+    when the caller passed ``token_ids=``, which is upstream's behaviour (only
+    the mutually-exclusive / provide-exactly-one messages are symmetric).
     """
 
-    token_ids: Sequence[str]
-    """Token ids whose market events should be delivered."""
+    asset_ids: Sequence[str]
+    """Asset IDs whose market events should be delivered."""
     custom_feature_enabled: bool = False
     """Whether to enable top-of-book and market lifecycle events."""
     topic: Literal["market"] = field(default="market", init=False)
 
-    def __post_init__(self) -> None:
-        if not isinstance(self.custom_feature_enabled, bool):
+    def __init__(
+        self,
+        *,
+        asset_ids: Sequence[str] | None = None,
+        token_ids: Sequence[str] | None = None,
+        custom_feature_enabled: bool = False,
+    ) -> None:
+        if asset_ids is not None and token_ids is not None:
+            raise UserInputError("asset_ids and token_ids are mutually exclusive")
+        values = asset_ids if asset_ids is not None else token_ids
+        if values is None:
+            raise UserInputError("Provide exactly one of asset_ids or token_ids")
+        if not isinstance(custom_feature_enabled, bool):
             raise UserInputError("custom_feature_enabled must be a bool")
-        if isinstance(self.token_ids, str | bytes):
-            raise UserInputError("token_ids must be a sequence of token ids, not a single string")
+        if isinstance(values, str | bytes):
+            raise UserInputError("asset_ids must be a sequence of asset ids, not a single string")
         normalized: list[str] = []
-        for tid in self.token_ids:
-            if not isinstance(tid, str):
-                raise UserInputError(f"token_id must be a string, got {type(tid).__name__}")
-            if not tid:
-                raise UserInputError("token_id must be non-empty")
-            normalized.append(tid)
+        for asset_id in values:
+            if not isinstance(asset_id, str):
+                raise UserInputError(f"asset_id must be a string, got {type(asset_id).__name__}")
+            if not asset_id:
+                raise UserInputError("asset_id must be non-empty")
+            normalized.append(asset_id)
         if not normalized:
-            raise UserInputError("token_ids must be a non-empty sequence")
-        object.__setattr__(self, "token_ids", tuple(normalized))
+            raise UserInputError("asset_ids must be a non-empty sequence")
+        object.__setattr__(self, "asset_ids", tuple(normalized))
+        object.__setattr__(self, "custom_feature_enabled", custom_feature_enabled)
+        object.__setattr__(self, "topic", "market")
+
+    @property
+    def token_ids(self) -> Sequence[str]:
+        """Deprecated alias for :attr:`asset_ids`."""
+
+        return self.asset_ids
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

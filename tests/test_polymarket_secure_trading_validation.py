@@ -177,6 +177,6 @@ def test_cancel_market_orders_requires_a_filter(secure, respx_mock):
 
     # py-sdk's exact missing-filter message.
     with pytest.raises(
-        UserInputError, match=r"^At least one of market or token_id is required\.$"
+        UserInputError, match=r"^At least one of market or asset_id is required\.$"
     ):
         secure.cancel_market_orders()

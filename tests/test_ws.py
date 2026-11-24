@@ -86,19 +86,20 @@ async def test_prices_stream_decodes_and_subscribes(aclient, respx_mock, monkeyp
 
     def fake_connect(url, **kwargs):
         captured_urls.append(url)
-        # second connection attempt raises to terminate the reconnect loop
         if len(captured_urls) > 1:
-            raise OSError("closed")
+            raise AssertionError("max_reconnects=0 must not reconnect")
         return fake
 
     monkeypatch.setattr(wsmod.websockets, "connect", fake_connect)
 
+    # The server closes cleanly after two frames; with max_reconnects=0 that
+    # clean close spends the budget and the stream ends.
     events = []
-    with pytest.raises(OSError):
-        async for ev in wsmod.aprices_stream(aclient, ["c1", "c2"], max_reconnects=0):
-            events.append(ev)
+    async for ev in wsmod.aprices_stream(aclient, ["c1", "c2"], max_reconnects=0):
+        events.append(ev)
 
     assert events == [{"type": "price", "p": "0.5"}, {"type": "price", "p": "0.6"}]
+    assert len(captured_urls) == 1
     # token was put on the URL
     assert "token=jwt-abc" in captured_urls[0]
     assert "/v1/ws/prices" in captured_urls[0]
@@ -116,13 +117,13 @@ async def test_stream_non_json_frame_wrapped(aclient, respx_mock, monkeypatch):
     def fake_connect(url, **kwargs):
         calls.append(url)
         if len(calls) > 1:
-            raise OSError("closed")
+            raise AssertionError("max_reconnects=0 must not reconnect")
         return fake
 
     monkeypatch.setattr(wsmod.websockets, "connect", fake_connect)
 
     events = []
-    with pytest.raises(OSError):
-        async for ev in wsmod.aexecutions_stream(aclient, max_reconnects=0):
-            events.append(ev)
+    async for ev in wsmod.aexecutions_stream(aclient, max_reconnects=0):
+        events.append(ev)
     assert events == [{"raw": "not-json-at-all"}]
+    assert len(calls) == 1

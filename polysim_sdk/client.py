@@ -21,19 +21,61 @@ from polysim_sdk._http import (
     DEFAULT_BASE_URL,
     DEFAULT_FLOOR_INTERVAL_SECONDS,
     DEFAULT_MAX_RETRIES,
+    DEFAULT_MAX_RETRY_AFTER_SECONDS,
     DEFAULT_TIMEOUT_SECONDS,
     SyncTransport,
     unwrap_list,
 )
 from polysim_sdk._version import DEFAULT_USER_AGENT
+from polysim_sdk.exceptions import PolySimError
+from polysim_sdk.simulation import SimulationNamespace
+
+#: Why ``entitlements()`` refuses instead of calling the server. The backend
+#: authenticates ``GET /v1/account/me/entitlements`` with a signed-in web
+#: session only (a Bearer JWT; ``X-API-Key`` is never read there) and exposes no
+#: API-key equivalent, so the call can only ever answer 401 to this client.
+_ENTITLEMENTS_NEEDS_WEB_SESSION = (
+    "entitlements() is not available with an API key: "
+    "GET /v1/account/me/entitlements accepts only a signed-in web session "
+    "(a Supabase access-token JWT sent as 'Authorization: Bearer'), and the API has "
+    "no API-key equivalent. For your key's tier and permissions use me(); for "
+    "the per-tier rate limits use tiers()."
+)
 
 
 class PolySimClient:
     """Thin sync wrapper around the public PolySimulator REST API.
 
     Pass an ``api_key`` explicitly or let the client read ``POLYSIM_API_KEY``
-    from the environment. ``base_url`` defaults to production; point it at
-    ``https://staging-api.polysimulator.com`` for staging.
+    from the environment. ``base_url`` (or ``POLYSIM_BASE_URL``) defaults to
+    production, ``https://api.polysimulator.com``. Keys belong to one
+    deployment's database: a production key is rejected with ``401`` by any
+    other host.
+
+    The key is optional. Without one the client reads public market data
+    (``list_markets``, ``list_updown``, ``get_spot``, ``tiers``, ...) and any
+    call that needs a key raises
+    :class:`~polysim_sdk.exceptions.ApiKeyRequiredError`.
+
+    ``max_retry_after`` (default 60 s) is the longest ``Retry-After`` the client
+    will sleep on inside a call. A ``429`` asking for longer raises
+    :class:`~polysim_sdk.exceptions.RateLimitError` at once, with
+    ``retry_after`` set to the server's value; ``None`` removes the ceiling.
+
+    The client paces itself to the rate limit the server reports. Once a
+    response carries ``X-RateLimit-Limit-Per-Second``, requests start no closer
+    together than that allows (a free key's 2 req/s: one every 0.55 s); when
+    ``X-RateLimit-Remaining`` reaches 0, the next request waits for the minute
+    window in ``X-RateLimit-Reset``. ``pace_from_headers=False`` turns this off
+    and keeps only ``floor_interval``.
+
+    Writes are retried only when a repeat cannot apply them twice. Reads,
+    ``DELETE``s and the calls the server dedupes on their ``Idempotency-Key``
+    (orders, batch orders, split/merge, backtests) retry through timeouts and
+    ``502``/``503``/``504``. Creating or rotating a key, creating or resetting a
+    wallet, resetting the API balance and cancel-all do not: a failure that may
+    have reached the server raises
+    :class:`~polysim_sdk.exceptions.OutcomeUnknownError` instead.
     """
 
     def __init__(
@@ -45,12 +87,15 @@ class PolySimClient:
         max_retries: int = DEFAULT_MAX_RETRIES,
         floor_interval: float = DEFAULT_FLOOR_INTERVAL_SECONDS,
         user_agent: str = DEFAULT_USER_AGENT,
+        max_retry_after: float | None = DEFAULT_MAX_RETRY_AFTER_SECONDS,
+        pace_from_headers: bool = True,
     ) -> None:
-        resolved_key = api_key or os.environ.get("POLYSIM_API_KEY")
-        if not resolved_key:
-            raise ValueError("API key required. Pass api_key=... or set POLYSIM_API_KEY.")
+        # No key is allowed: public market data needs none. Such a client sends
+        # no X-API-Key header, and a call that does need a key raises
+        # ApiKeyRequiredError (HTTP 401) saying where to create one.
+        resolved_key = api_key or os.environ.get("POLYSIM_API_KEY") or None
         resolved_base = base_url or os.environ.get("POLYSIM_BASE_URL") or DEFAULT_BASE_URL
-        self._api_key = resolved_key
+        self._api_key: str | None = resolved_key
         self._transport = SyncTransport(
             resolved_key,
             resolved_base,
@@ -58,7 +103,10 @@ class PolySimClient:
             max_retries=max_retries,
             floor_interval=floor_interval,
             user_agent=user_agent,
+            max_retry_after=max_retry_after,
+            pace_from_headers=pace_from_headers,
         )
+        self.simulation = SimulationNamespace(self._transport)
 
     @property
     def base_url(self) -> str:
@@ -136,6 +184,44 @@ class PolySimClient:
             keys=("history", "trades", "items"),
         )
 
+    def settlements(
+        self,
+        *,
+        limit: int = 100,
+        cursor: str | None = None,
+        wallet_id: str | None = None,
+        market_id: str | None = None,
+        from_: str | None = None,
+        to: str | None = None,
+    ) -> dict[str, Any]:
+        """``GET /v1/account/settlements`` — one page of your settled positions.
+
+        One row per position a market resolution closed, newest position first
+        (ordered by ``position_id``, the paging cursor, not by settlement time): what
+        you held (``quantity``, ``avg_entry_price``, ``cost_basis``), what it
+        paid (``payout``, ``payout_per_share``), ``realized_pnl`` and
+        ``result`` (``won`` / ``lost`` / ``split`` / ``expired`` / ``partial`` /
+        ``unknown``). Numbers are strings. Returns ``{"data": [...],
+        "next_cursor": "..."}``; pass ``next_cursor`` back as ``cursor`` for
+        the next page, and an empty ``next_cursor`` means the last page (or use
+        :func:`polysim_sdk.pagination.iter_settlements`). ``limit`` is at most
+        500. ``wallet_id`` scopes like :meth:`positions` (omitted = the API
+        wallet); ``from_`` / ``to`` bound the settlement time and ``from_`` is
+        sent under the wire name ``from``.
+        """
+        params: dict[str, Any] = {"limit": limit}
+        if cursor:
+            params["cursor"] = cursor
+        if wallet_id:
+            params["wallet_id"] = wallet_id
+        if market_id:
+            params["market_id"] = market_id
+        if from_ is not None:
+            params["from"] = from_
+        if to is not None:
+            params["to"] = to
+        return self._transport.request("GET", "/v1/account/settlements", params=params)
+
     def equity(
         self, *, limit: int | None = None, wallet_id: str | None = None
     ) -> list[dict[str, Any]]:
@@ -151,12 +237,28 @@ class PolySimClient:
         )
 
     def entitlements(self) -> dict[str, Any]:
-        """``GET /v1/account/me/entitlements`` — tier + entitlement info."""
-        return self._transport.request("GET", "/v1/account/me/entitlements")
+        """Not available with an API key — always raises :class:`PolySimError`.
+
+        ``GET /v1/account/me/entitlements`` (the plan feature map the web app
+        reads) authenticates a signed-in web session only: a Supabase JWT as
+        ``Authorization: Bearer``. It never reads ``X-API-Key``, and the API
+        has no key-authenticated equivalent, so calling it from this client
+        could only return ``401``. The method is kept so existing callers get
+        an explanation rather than an ``AttributeError``.
+
+        Use :meth:`me` for your key's ``tier`` and ``permissions`` and
+        :meth:`tiers` for the per-tier rate limits.
+        """
+        raise PolySimError(_ENTITLEMENTS_NEEDS_WEB_SESSION)
 
     def reset_api_balance(self) -> dict[str, Any]:
         """``POST /v1/account/reset-api-balance`` — reset API wallet to baseline."""
-        return self._transport.request("POST", "/v1/account/reset-api-balance", json_body={})
+        return self._transport.request(
+            "POST",
+            "/v1/account/reset-api-balance",
+            json_body={},
+            idempotency_key=str(uuid.uuid4()),
+        )
 
     # ── Wallets ─────────────────────────────────────────────────────────
 
@@ -172,7 +274,10 @@ class PolySimClient:
     def create_wallet(self, *, name: str, kind: str) -> dict[str, Any]:
         """``POST /v1/me/wallets`` — the request body field is ``label``."""
         return self._transport.request(
-            "POST", "/v1/me/wallets", json_body={"label": name, "kind": kind}
+            "POST",
+            "/v1/me/wallets",
+            json_body={"label": name, "kind": kind},
+            idempotency_key=str(uuid.uuid4()),
         )
 
     def get_wallet(self, wallet_id: str) -> dict[str, Any]:
@@ -186,7 +291,10 @@ class PolySimClient:
         ergonomics).
         """
         return self._transport.request(
-            "PATCH", f"/v1/me/wallets/{wallet_id}", json_body={"label": name}
+            "PATCH",
+            f"/v1/me/wallets/{wallet_id}",
+            json_body={"label": name},
+            retry_safe=True,  # setting a label twice leaves one label
         )
 
     def archive_wallet(self, wallet_id: str) -> dict[str, Any]:
@@ -195,7 +303,12 @@ class PolySimClient:
 
     def reset_wallet(self, wallet_id: str) -> dict[str, Any]:
         """``POST /v1/me/wallets/{wallet_id}/reset`` — reset to baseline."""
-        return self._transport.request("POST", f"/v1/me/wallets/{wallet_id}/reset", json_body={})
+        return self._transport.request(
+            "POST",
+            f"/v1/me/wallets/{wallet_id}/reset",
+            json_body={},
+            idempotency_key=str(uuid.uuid4()),
+        )
 
     # ── Market data ─────────────────────────────────────────────────────
 
@@ -325,7 +438,9 @@ class PolySimClient:
 
         Each row carries ``slug``, ``condition_id``, ``time_range``,
         ``start_date``/``end_date``, ``group_item_threshold`` (the resolution
-        strike — ``None`` until the window opens), ``live_price`` and a nested
+        strike — ``None`` until the window opens, and it can STAY ``None`` on an
+        open window when the upstream feed publishes no threshold for it, so do
+        not read ``None`` as "not open yet"), ``live_price`` and a nested
         ``markets`` array with ``token_ids`` / ``outcomes`` / ``outcome_prices``.
         For the live underlying spot price and available assets/intervals, use
         :meth:`get_updown` and read its top-level keys.
@@ -354,10 +469,10 @@ class PolySimClient:
         """``GET /v1/markets/updown`` — the full crypto Up/Down payload (dict).
 
         Unlike :meth:`list_updown`, this returns the raw response, which carries
-        far more than the market list: ``crypto_prices`` (live spot per asset,
-        e.g. ``payload["crypto_prices"]["BTC"]["price"]``), ``available_assets``,
-        ``available_intervals``, ``interval_counts`` / ``asset_counts``, and the
-        pre-grouped ``grouped_by_asset`` / ``grouped_by_interval`` views.
+        metadata alongside the canonical market list: ``crypto_prices`` (live
+        spot per asset, e.g. ``payload["crypto_prices"]["BTC"]["price"]``),
+        ``available_assets``, ``available_intervals``, and
+        ``interval_counts`` / ``asset_counts``.
 
         ``asset`` and ``interval`` filter server-side (same values as
         :meth:`list_updown`).
@@ -494,6 +609,7 @@ class PolySimClient:
             "/v1/orders",
             json_body=body,
             idempotency_key=idempotency_key or client_order_id or str(uuid.uuid4()),
+            retry_safe=True,  # the server dedupes on the Idempotency-Key
         )
 
     def place_orders(self, orders: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -521,6 +637,9 @@ class PolySimClient:
             "POST",
             "/v1/orders/batch",
             json_body={"orders": stamped},
+            # Each entry carries a client_order_id the server dedupes on, so
+            # a retried batch cannot place an order twice.
+            retry_safe=True,
         )
         return unwrap_list(result, keys=("orders", "results", "items"))
 
@@ -565,6 +684,7 @@ class PolySimClient:
             "POST",
             "/v1/cancel-all",
             json_body={},
+            idempotency_key=str(uuid.uuid4()),
             extra_headers={"X-Confirm-Cancel-All": "true"},
         )
 
@@ -576,6 +696,65 @@ class PolySimClient:
         """
         return self._transport.request(
             "DELETE", "/v1/cancel-market-orders", params={"market": market_id}
+        )
+
+    def split_position(
+        self,
+        condition_id: str,
+        amount: str,
+        *,
+        wallet_id: int | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """``POST /v1/split`` — paper split of ``amount`` USDC into a full set.
+
+        Debits ``amount`` of free cash and adds ``amount`` YES and ``amount`` NO
+        shares of the market (cost basis $0.50 each). ``amount`` is a decimal
+        string in USDC with at most 2 decimals. ``wallet_id`` selects one of your
+        SANDBOX wallets; omit it to use the API wallet.
+
+        The endpoint exists only on a server that offers paper split/merge
+        (the hosted API does not yet); otherwise the call raises
+        :class:`~polysim_sdk.exceptions.ApiError` with ``status_code=404`` and
+        ``code="HTTP_404"``. A UUID4 ``Idempotency-Key`` is sent when you do not
+        pass one, so the transport's automatic retries cannot split twice.
+        """
+        return self._split_merge("/v1/split", condition_id, amount, wallet_id, idempotency_key)
+
+    def merge_positions(
+        self,
+        condition_id: str,
+        amount: str,
+        *,
+        wallet_id: int | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """``POST /v1/merge`` — paper merge of ``amount`` YES + NO back into USDC.
+
+        ``amount`` is the number of shares of EACH outcome (a decimal string with
+        at most 2 decimals), or ``"max"`` for the smaller holding. The response
+        carries ``realized_pnl``. Same flag, wallet and idempotency rules as
+        :meth:`split_position`.
+        """
+        return self._split_merge("/v1/merge", condition_id, amount, wallet_id, idempotency_key)
+
+    def _split_merge(
+        self,
+        path: str,
+        condition_id: str,
+        amount: str,
+        wallet_id: int | None,
+        idempotency_key: str | None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"condition_id": condition_id, "amount": amount}
+        if wallet_id is not None:
+            body["wallet_id"] = wallet_id
+        return self._transport.request(
+            "POST",
+            path,
+            json_body=body,
+            idempotency_key=idempotency_key or str(uuid.uuid4()),
+            retry_safe=True,  # the server dedupes on the Idempotency-Key
         )
 
     def list_orders(
@@ -687,20 +866,27 @@ class PolySimClient:
         self,
         *,
         name: str,
-        tier: str = "free",
+        tier: str | None = None,
         permissions: list[str] | None = None,
     ) -> dict[str, Any]:
-        """``POST /v1/keys`` — mint a new API key. Requires an active
-        ``api_access`` grant for any tier above free. The raw key value is
-        returned ONCE in the response.
+        """``POST /v1/keys`` — mint a new API key. The raw key value is returned
+        ONCE in the response.
 
-        ``tier`` defaults to ``"free"``; pass e.g. ``"pro"`` / ``"pro_plus"``
-        when your grant allows it. ``permissions`` optionally scopes the key.
+        Leave ``tier`` unset (the default) to get a key at the tier your
+        subscription or ``api_access`` grant entitles you to: the field is then
+        omitted from the request and the server resolves it. Pass a tier (e.g.
+        ``"free"``) only to mint a key *below* your entitlement; asking for one
+        above it is refused with ``403`` (``TIER_REQUIRES_UPGRADE`` /
+        ``TIER_NOT_AUTHORIZED``). ``permissions`` optionally scopes the key.
         """
-        body: dict[str, Any] = {"name": name, "tier": tier}
+        body: dict[str, Any] = {"name": name}
+        if tier is not None:
+            body["tier"] = tier
         if permissions is not None:
             body["permissions"] = permissions
-        return self._transport.request("POST", "/v1/keys", json_body=body)
+        return self._transport.request(
+            "POST", "/v1/keys", json_body=body, idempotency_key=str(uuid.uuid4())
+        )
 
     @classmethod
     def bootstrap(
@@ -709,12 +895,13 @@ class PolySimClient:
         jwt: str,
         name: str,
         base_url: str | None = None,
-        tier: str = "free",
+        tier: str | None = None,
         permissions: list[str] | None = None,
         timeout: float = DEFAULT_TIMEOUT_SECONDS,
         max_retries: int = DEFAULT_MAX_RETRIES,
         floor_interval: float = DEFAULT_FLOOR_INTERVAL_SECONDS,
         user_agent: str = DEFAULT_USER_AGENT,
+        max_retry_after: float | None = DEFAULT_MAX_RETRY_AFTER_SECONDS,
     ) -> dict[str, Any]:
         """``POST /v1/keys/bootstrap`` — mint the FIRST key from a Supabase JWT.
 
@@ -723,6 +910,9 @@ class PolySimClient:
         authenticates purely with the JWT (sent as ``Authorization: Bearer``).
         The raw key value is returned ONCE in the response — construct a normal
         :class:`PolySimClient` with it for everything else.
+
+        ``tier`` works as in :meth:`create_key`: unset (the default) means the
+        server mints at your entitlement; an explicit value is sent as given.
         """
         resolved_base = base_url or os.environ.get("POLYSIM_BASE_URL") or DEFAULT_BASE_URL
         transport = SyncTransport(
@@ -732,8 +922,11 @@ class PolySimClient:
             max_retries=max_retries,
             floor_interval=floor_interval,
             user_agent=user_agent,
+            max_retry_after=max_retry_after,
         )
-        body: dict[str, Any] = {"name": name, "tier": tier}
+        body: dict[str, Any] = {"name": name}
+        if tier is not None:
+            body["tier"] = tier
         if permissions is not None:
             body["permissions"] = permissions
         try:
@@ -741,6 +934,7 @@ class PolySimClient:
                 "POST",
                 "/v1/keys/bootstrap",
                 json_body=body,
+                idempotency_key=str(uuid.uuid4()),
                 extra_headers={"Authorization": f"Bearer {jwt}"},
             )
         finally:
@@ -758,16 +952,27 @@ class PolySimClient:
             "POST",
             "/v1/keys/bootstrap",
             json_body={"name": name},
+            idempotency_key=str(uuid.uuid4()),
             extra_headers={"Authorization": f"Bearer {jwt}"},
         )
 
     def rotate_key(self, key_id: str) -> dict[str, Any]:
         """``POST /v1/keys/{key_id}/rotate`` — rotate to a fresh value."""
-        return self._transport.request("POST", f"/v1/keys/{key_id}/rotate", json_body={})
+        return self._transport.request(
+            "POST",
+            f"/v1/keys/{key_id}/rotate",
+            json_body={},
+            idempotency_key=str(uuid.uuid4()),
+        )
 
     def rename_key(self, key_id: str, *, name: str) -> dict[str, Any]:
         """``PATCH /v1/keys/{key_id}`` — rename a key."""
-        return self._transport.request("PATCH", f"/v1/keys/{key_id}", json_body={"name": name})
+        return self._transport.request(
+            "PATCH",
+            f"/v1/keys/{key_id}",
+            json_body={"name": name},
+            retry_safe=True,  # setting a name twice leaves one name
+        )
 
     def delete_key(self, key_id: str) -> dict[str, Any]:
         """``DELETE /v1/keys/{key_id}`` — revoke a key."""
@@ -786,7 +991,9 @@ class PolySimClient:
 
     def ws_token(self) -> dict[str, Any]:
         """``POST /v1/keys/ws-token`` — mint a short-lived (60s) WS JWT."""
-        return self._transport.request("POST", "/v1/keys/ws-token", json_body={})
+        return self._transport.request(
+            "POST", "/v1/keys/ws-token", json_body={}, retry_safe=True
+        )
 
     # ── Export ──────────────────────────────────────────────────────────
 
@@ -817,4 +1024,36 @@ class PolySimClient:
             params["market_id"] = market_id
         return self._transport.request(
             "GET", "/v1/export/trades.csv", params=params or None, raw=True
+        )
+
+    def export_settlements_csv(
+        self,
+        *,
+        wallet_id: int | str | None = None,
+        from_: str | None = None,
+        to: str | None = None,
+        market_id: str | None = None,
+    ) -> str:
+        """``GET /v1/export/settlements.csv`` — settled positions as raw CSV text.
+
+        The rows of :meth:`settlements` with its columns, in the same row
+        order (by ``position_id``, newest position first), streamed in one
+        response. Paid plans only (``402`` on Free), like
+        :meth:`export_trades_csv`. ``wallet_id`` scopes the export to one
+        wallet (omitted = every wallet); ``from_`` / ``to`` bound the settlement
+        time (``from_`` is sent as ``from``); ``market_id`` filters to one
+        market. Past the server's row cap the last line is a ``# truncated``
+        note: narrow the date range to export the rest.
+        """
+        params: dict[str, Any] = {}
+        if wallet_id is not None:
+            params["wallet_id"] = wallet_id
+        if from_ is not None:
+            params["from"] = from_
+        if to is not None:
+            params["to"] = to
+        if market_id is not None:
+            params["market_id"] = market_id
+        return self._transport.request(
+            "GET", "/v1/export/settlements.csv", params=params or None, raw=True
         )

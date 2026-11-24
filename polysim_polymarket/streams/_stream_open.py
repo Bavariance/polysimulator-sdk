@@ -22,7 +22,7 @@ SEAMS — documented:
   client-side filter in the adapter (the channel itself delivers all of the
   account's fills).
 
-* **Market subscription identifiers.** ``MarketSpec.token_ids`` hold the SDK's
+* **Market subscription identifiers.** ``MarketSpec.asset_ids`` hold the SDK's
   canonical ``condition_id:LABEL`` tokens (the same form ``get_*`` + trading
   use). The backend prices WS subscribes by ``condition_id`` (its ``markets``
   key — token ids are explicitly REJECTED there), so the opener strips the
@@ -75,7 +75,7 @@ _TOPIC_TO_CRYPTO_SOURCE: dict[str, str] = {
 def _condition_ids_for(token_ids: Sequence[str]) -> list[str]:
     """Strip the ``:LABEL`` suffix from each SDK token to its condition id.
 
-    ``MarketSpec.token_ids`` are the SDK's canonical ``condition_id:LABEL``
+    ``MarketSpec.asset_ids`` are the SDK's canonical ``condition_id:LABEL``
     tokens, but the backend prices WS subscribes by ``condition_id`` (it
     explicitly REJECTS token ids on its ``markets`` key). We reduce each token to
     its bare condition id via :func:`._adapt._split_condition_id` — a GENERIC
@@ -101,7 +101,7 @@ def open_market_stream(
 ) -> AsyncSubscriptionHandle[MarketEvent]:
     """Open a ``market`` stream over ``ws.aprices_stream`` for ``spec``.
 
-    Subscribes by the condition ids derived from ``spec.token_ids`` (the prices
+    Subscribes by the condition ids derived from ``spec.asset_ids`` (the prices
     WS subscribes by condition id); the adapter then DERIVES each outcome's SDK
     token (``condition_id:LABEL``) from the frame's ``market_id`` + outcome
     ``label`` and filters those against the spec's ``condition_id:LABEL`` token
@@ -109,7 +109,7 @@ def open_market_stream(
     """
     from polysim_sdk import ws
 
-    source = ws.aprices_stream(client, _condition_ids_for(spec.token_ids))
+    source = ws.aprices_stream(client, _condition_ids_for(spec.asset_ids))
     return run_stream(
         source=source,
         adapt=adapt_prices_frame,

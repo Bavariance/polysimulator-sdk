@@ -54,35 +54,44 @@ what authenticates. The mirror accepts BOTH the real-PM
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime
 from decimal import Decimal
 from types import TracebackType
 from typing import Any, Literal, overload
 
-from polysim_polymarket.clients import _account, _onchain, _trade
+from polysim_polymarket.clients import _account, _common, _onchain, _trade
+from polysim_polymarket.clients._not_supported import AsyncSecureClientNotSupported
 from polysim_polymarket.clients.async_public import AsyncPublicClient
 from polysim_polymarket.environments import PRODUCTION, Environment
-from polysim_polymarket.errors import PolyApiException, UserInputError
+from polysim_polymarket.errors import (
+    NotSupportedOnPaper,
+    PolyApiException,
+    UserInputError,
+)
 from polysim_polymarket.models import (
     ApiKeyCreds,
     AssetType,
     BalanceAllowance,
     BuilderFeeRates,
+    BuilderStanding,
     BuilderTrade,
-    BuilderVolumeEntry,
-    BuilderVolumeTimePeriod,
+    BuilderVolumeInterval,
+    BuilderVolumePoint,
     CancelOrdersResponse,
     ClobTrade,
     CurrentReward,
     LastTradePrice,
     LastTradePriceForToken,
-    LeaderboardTimePeriod,
+    LeaderboardWindow,
     Market,
     MarketOrderType,
     MarketReward,
+    MissingTradingApprovals,
     Notification,
     OpenOrder,
     OrderBook,
+    OrderHeartbeat,
     OrderResponse,
     OrderSide,
     PriceHistoryInterval,
@@ -91,6 +100,7 @@ from polysim_polymarket.models import (
     RewardsPercentages,
     SignedOrder,
     TotalUserEarning,
+    TradingApprovalsState,
     UserEarning,
     UserRewardsEarning,
 )
@@ -116,7 +126,7 @@ from polysim_polymarket.streams._stream_open import open_secure_stream as _open_
 TransactionHandle = _onchain.TransactionHandle
 
 
-class AsyncSecureClient:
+class AsyncSecureClient(AsyncSecureClientNotSupported):
     """Async authenticated Polymarket-compatible client over the PolySim paper API.
 
     The async twin of :class:`~polysim_polymarket.clients.secure.SecureClient`.
@@ -165,6 +175,8 @@ class AsyncSecureClient:
         # token-id -> (market_id, outcome) reverse-resolution cache, populated
         # lazily for real-Polymarket outcome-token ids on the order paths.
         self._token_coordinates: dict[str, tuple[str, str]] = {}
+        # Which paper no-op warnings (split/merge) this client already logged.
+        self._paper_noop_warned: set[str] = set()
 
     # ── alternate constructor (real-PM parity) ──────────────────────────────
 
@@ -180,6 +192,7 @@ class AsyncSecureClient:
         nonce: int = 0,
         host: str | None = None,
         logger: logging.Logger | None = None,
+        on_rate_limit_update: Callable[..., object] | None = None,
         **_ignored: Any,
     ) -> AsyncSecureClient:
         """Create an authenticated async client, mirroring py-sdk's
@@ -187,9 +200,10 @@ class AsyncSecureClient:
 
         On real Polymarket this derives HMAC credentials from ``private_key`` (an
         on-chain signature, hence the ``await``). PolySimulator is paper trading,
-        so ``private_key`` / ``wallet`` / ``nonce`` / ``logger`` and the on-chain
-        kwargs are accepted-and-inert — the ``api_key`` (or ``POLYSIM_API_KEY``
-        env) is what authenticates, and there is no network round-trip to await. A
+        so ``private_key`` / ``wallet`` / ``nonce`` / ``logger`` /
+        ``on_rate_limit_update`` and the on-chain kwargs are accepted-and-inert —
+        the ``api_key`` (or ``POLYSIM_API_KEY`` env) is what authenticates, and
+        there is no network round-trip to await. A
         bot ports by deleting the on-chain prelude and swapping the import prefix;
         this call site (``await ...create(...)``) otherwise stays put.
         """
@@ -208,7 +222,12 @@ class AsyncSecureClient:
 
         A **property** (not a method), mirroring the sync client + py-sdk's
         ``AsyncSecureClient.environment`` so a ported bot reads
-        ``client.environment.clob_url`` without the call parens.
+        ``client.environment.name`` without the call parens — the ONE field
+        real py-sdk 0.7.1 still exposes publicly on ``Environment``. Reading
+        any other field (e.g. ``client.environment.clob_url``) is a
+        **paper-mode-only** convenience: on real Polymarket 0.7.1,
+        ``Environment`` is opaque and every other field lives behind a
+        private ``_config`` (see :mod:`polysim_polymarket.environments`).
         """
         return self._environment
 
@@ -279,25 +298,51 @@ class AsyncSecureClient:
     # behaviour is identical by construction — same validation guards, same
     # _common logic, same models.
 
-    async def get_order_book(self, *, token_id: str) -> OrderBook:
+    async def get_order_book(
+        self,
+        *,
+        asset_id: str | None = None,
+        token_id: str | None = None,
+    ) -> OrderBook:
         """Get the order book for a token. Shares ``AsyncPublicClient.get_order_book``."""
-        return await self._public.get_order_book(token_id=token_id)
+        return await self._public.get_order_book(asset_id=asset_id, token_id=token_id)
 
-    async def get_order_books(self, *, token_ids: Sequence[str]) -> tuple[OrderBook, ...]:
+    async def get_order_books(
+        self,
+        *,
+        asset_ids: Sequence[str] | None = None,
+        token_ids: Sequence[str] | None = None,
+    ) -> tuple[OrderBook, ...]:
         """Get order books for multiple tokens. Shares ``AsyncPublicClient.get_order_books``."""
-        return await self._public.get_order_books(token_ids=token_ids)
+        return await self._public.get_order_books(asset_ids=asset_ids, token_ids=token_ids)
 
-    async def get_midpoint(self, *, token_id: str) -> Decimal:
+    async def get_midpoint(
+        self,
+        *,
+        asset_id: str | None = None,
+        token_id: str | None = None,
+    ) -> Decimal:
         """Get the midpoint price for a token. Shares ``AsyncPublicClient.get_midpoint``."""
-        return await self._public.get_midpoint(token_id=token_id)
+        return await self._public.get_midpoint(asset_id=asset_id, token_id=token_id)
 
-    async def get_midpoints(self, *, token_ids: Sequence[str]) -> dict[str, Decimal]:
+    async def get_midpoints(
+        self,
+        *,
+        asset_ids: Sequence[str] | None = None,
+        token_ids: Sequence[str] | None = None,
+    ) -> dict[str, Decimal]:
         """Get midpoint prices for multiple tokens. Shares ``AsyncPublicClient.get_midpoints``."""
-        return await self._public.get_midpoints(token_ids=token_ids)
+        return await self._public.get_midpoints(asset_ids=asset_ids, token_ids=token_ids)
 
-    async def get_price(self, *, token_id: str, side: OrderSide) -> Decimal:
+    async def get_price(
+        self,
+        *,
+        asset_id: str | None = None,
+        token_id: str | None = None,
+        side: OrderSide,
+    ) -> Decimal:
         """Get the executable price for a token side. Shares ``AsyncPublicClient.get_price``."""
-        return await self._public.get_price(token_id=token_id, side=side)
+        return await self._public.get_price(asset_id=asset_id, token_id=token_id, side=side)
 
     async def get_prices(
         self, *, requests: Sequence[PriceRequest]
@@ -305,35 +350,82 @@ class AsyncSecureClient:
         """Get prices for multiple token-side requests. Shares ``AsyncPublicClient.get_prices``."""
         return await self._public.get_prices(requests=requests)
 
-    async def get_spread(self, *, token_id: str) -> Decimal:
+    async def get_spread(
+        self,
+        *,
+        asset_id: str | None = None,
+        token_id: str | None = None,
+    ) -> Decimal:
         """Get the bid-ask spread for a token. Shares ``AsyncPublicClient.get_spread``."""
-        return await self._public.get_spread(token_id=token_id)
+        return await self._public.get_spread(asset_id=asset_id, token_id=token_id)
 
-    async def get_spreads(self, *, token_ids: Sequence[str]) -> dict[str, Decimal]:
+    async def get_spreads(
+        self,
+        *,
+        asset_ids: Sequence[str] | None = None,
+        token_ids: Sequence[str] | None = None,
+    ) -> dict[str, Decimal]:
         """Get bid-ask spreads for multiple tokens. Shares ``AsyncPublicClient.get_spreads``."""
-        return await self._public.get_spreads(token_ids=token_ids)
+        return await self._public.get_spreads(asset_ids=asset_ids, token_ids=token_ids)
 
-    async def get_last_trade_price(self, *, token_id: str) -> LastTradePrice:
-        """Get the most recent trade price for a token. Shares the public singular."""
-        return await self._public.get_last_trade_price(token_id=token_id)
+    async def get_last_trade_price(
+        self,
+        *,
+        asset_id: str | None = None,
+        token_id: str | None = None,
+    ) -> LastTradePrice | None:
+        """Get the most recent trade price for a token. Shares the public singular.
+
+        Returns ``None`` when the token has no trade history (py-sdk 0.6.0's fix
+        — see ``PublicClient.get_last_trade_price``).
+        """
+        return await self._public.get_last_trade_price(asset_id=asset_id, token_id=token_id)
 
     async def get_last_trade_prices(
-        self, *, token_ids: Sequence[str]
+        self,
+        *,
+        asset_ids: Sequence[str] | None = None,
+        token_ids: Sequence[str] | None = None,
     ) -> tuple[LastTradePriceForToken, ...]:
         """Get the most recent trade prices for multiple tokens. Shares the public plural."""
-        return await self._public.get_last_trade_prices(token_ids=token_ids)
+        return await self._public.get_last_trade_prices(asset_ids=asset_ids, token_ids=token_ids)
+
+    def list_price_history(
+        self,
+        *,
+        asset_id: str,
+        interval: PriceHistoryInterval | None = None,
+        start: int | datetime | None = None,
+        end: int | datetime | None = None,
+        as_of: int | datetime | None = None,
+        bucket_seconds: int | None = None,
+        page_size: int | None = None,
+    ) -> AsyncPaginator[PriceHistoryPoint]:
+        """List historical prices. Shares the public ``list_price_history``."""
+        return self._public.list_price_history(
+            asset_id=asset_id,
+            interval=interval,
+            start=start,
+            end=end,
+            as_of=as_of,
+            bucket_seconds=bucket_seconds,
+            page_size=page_size,
+        )
 
     async def get_price_history(
         self,
         *,
-        token_id: str,
+        asset_id: str | None = None,
+        token_id: str | None = None,
         start_ts: int | None = None,
         end_ts: int | None = None,
         fidelity: int | None = None,
         interval: PriceHistoryInterval | None = None,
     ) -> tuple[PriceHistoryPoint, ...]:
-        """Get historical price points for a token. Shares the public read."""
-        return await self._public.get_price_history(
+        """Deprecated alias of :meth:`list_price_history` (see the public client)."""
+        _common.warn_get_price_history_deprecated()
+        return await self._public._price_history_legacy(
+            asset_id=asset_id,
             token_id=token_id,
             start_ts=start_ts,
             end_ts=end_ts,
@@ -344,7 +436,8 @@ class AsyncSecureClient:
     async def estimate_market_price(
         self,
         *,
-        token_id: str,
+        asset_id: str | None = None,
+        token_id: str | None = None,
         side: OrderSide,
         amount: Decimal | int | float | str | None = None,
         shares: Decimal | int | float | str | None = None,
@@ -355,6 +448,7 @@ class AsyncSecureClient:
         Shares ``AsyncPublicClient.estimate_market_price``.
         """
         return await self._public.estimate_market_price(
+            asset_id=asset_id,
             token_id=token_id,
             side=side,
             amount=amount,
@@ -385,8 +479,8 @@ class AsyncSecureClient:
         condition_ids: str | Sequence[str] | None = None,
         cyom: bool | None = None,
         decimalized: bool | None = None,
-        end_date_max: str | None = None,
-        end_date_min: str | None = None,
+        end_date_max: str | datetime | None = None,
+        end_date_min: str | datetime | None = None,
         game_id: str | None = None,
         ids: int | Sequence[int] | None = None,
         include_tag: bool | None = None,
@@ -395,18 +489,22 @@ class AsyncSecureClient:
         locale: str | None = None,
         market_maker_addresses: str | Sequence[str] | None = None,
         order: str | None = None,
+        onchain_event_ids: str | Sequence[str] | None = None,
         position_ids: str | Sequence[str] | None = None,
         question_ids: str | Sequence[str] | None = None,
         related_tags: bool | None = None,
+        request_ids: str | Sequence[str] | None = None,
+        resolution_status: str | None = None,
         rfq_enabled: bool | None = None,
         rewards_min_size: float | None = None,
         slug: str | Sequence[str] | None = None,
         sports_market_types: str | Sequence[str] | None = None,
-        start_date_max: str | None = None,
-        start_date_min: str | None = None,
+        start_date_max: str | datetime | None = None,
+        start_date_min: str | datetime | None = None,
         tag_id: int | None = None,
         tag_match: str | None = None,
         uma_resolution_status: str | None = None,
+        version: str | Sequence[str] | None = None,
         volume_num_max: float | None = None,
         volume_num_min: float | None = None,
         page_size: int = 20,
@@ -434,9 +532,12 @@ class AsyncSecureClient:
             locale=locale,
             market_maker_addresses=market_maker_addresses,
             order=order,
+            onchain_event_ids=onchain_event_ids,
             position_ids=position_ids,
             question_ids=question_ids,
             related_tags=related_tags,
+            request_ids=request_ids,
+            resolution_status=resolution_status,
             rfq_enabled=rfq_enabled,
             rewards_min_size=rewards_min_size,
             slug=slug,
@@ -446,6 +547,7 @@ class AsyncSecureClient:
             tag_id=tag_id,
             tag_match=tag_match,
             uma_resolution_status=uma_resolution_status,
+            version=version,
             volume_num_max=volume_num_max,
             volume_num_min=volume_num_min,
             page_size=page_size,
@@ -484,7 +586,11 @@ class AsyncSecureClient:
     # ── account / liveness reads ────────────────────────────────────────────
 
     async def get_balance_allowance(
-        self, *, asset_type: AssetType, token_id: str | None = None
+        self,
+        *,
+        asset_type: AssetType,
+        asset_id: str | None = None,
+        token_id: str | None = None,
     ) -> BalanceAllowance:
         """Get balance and allowance information for an asset.
 
@@ -497,6 +603,7 @@ class AsyncSecureClient:
         as the conditional-token balance (matching real py-sdk's CONDITIONAL
         semantics — the held conditional token, not collateral; flat = 0).
         """
+        token_id = _common.resolve_optional_asset_id(asset_id=asset_id, token_id=token_id)
         _account.validate_asset_type(asset_type)
         if asset_type == "CONDITIONAL":
             if not token_id:
@@ -527,20 +634,29 @@ class AsyncSecureClient:
     # ── authenticated order reads ───────────────────────────────────────────
 
     async def get_order(self, *, order_id: str) -> OpenOrder:
-        """Get one open order for the authenticated account.
+        """Get one order for the authenticated account, in any status.
 
         Async twin of ``SecureClient.get_order``: validates ``order_id`` via the
         shared :func:`_account.require_nonempty`, reads
         ``GET /v1/orders/{order_id}`` (awaited), and adapts the row onto
-        ``OpenOrder`` via :func:`_account.adapt_open_order`.
+        ``OpenOrder`` via :func:`_account.parse_open_order`. An id the account
+        has no order for raises ``RequestRejectedError`` with status 404
+        (py-sdk 0.20.1).
         """
         validated = _account.require_nonempty("order_id", order_id)
-        raw = await self._client.get_order(validated)
-        return _account.adapt_open_order(raw)
+        try:
+            raw = await self._client.get_order(validated)
+        except PolyApiException as error:
+            mapped = _account.order_lookup_error(validated, error)
+            if mapped is error:
+                raise
+            raise mapped from error
+        return _account.parse_open_order(raw, order_id=validated)
 
     def list_open_orders(
         self,
         *,
+        asset_id: str | None = None,
         token_id: str | None = None,
         id: str | None = None,
         market: str | None = None,
@@ -551,9 +667,16 @@ class AsyncSecureClient:
         ``AsyncPaginator[OpenOrder]`` synchronously). Each page-fetch awaits
         PolySimulator's Polymarket-shape ``GET /v1/data/orders`` and adapts via the
         shared :func:`_account.adapt_open_orders_page`.
+
+        Since py-sdk 0.20.0 an ``asset_id`` (or deprecated ``token_id``) filter
+        needs the market condition id in ``market``: without it the paginator
+        raises ``UserInputError`` when it fetches a page, exactly like py-sdk.
         """
+        token_id = _common.resolve_optional_asset_id(asset_id=asset_id, token_id=token_id)
 
         async def fetch(cursor: str | None) -> Page[OpenOrder]:
+            if token_id is not None:
+                _account.require_market_for_asset_filter(market)
             envelope = await self._client.data_orders(
                 id=id,
                 market=market,
@@ -568,6 +691,7 @@ class AsyncSecureClient:
     def list_account_trades(
         self,
         *,
+        asset_id: str | None = None,
         token_id: str | None = None,
         id: str | None = None,
         market: str | None = None,
@@ -583,6 +707,7 @@ class AsyncSecureClient:
         :func:`_account.adapt_account_trades_page`. ``id`` / ``maker_address`` are
         accepted for py-sdk signature parity and ignored (documented seam).
         """
+        token_id = _common.resolve_optional_asset_id(asset_id=asset_id, token_id=token_id)
 
         async def fetch(cursor: str | None) -> Page[ClobTrade]:
             envelope = await self._client.data_trades(
@@ -629,7 +754,8 @@ class AsyncSecureClient:
     async def create_limit_order(
         self,
         *,
-        token_id: str,
+        asset_id: str | None = None,
+        token_id: str | None = None,
         price: Decimal | int | float | str,
         size: Decimal | int | float | str,
         side: OrderSide,
@@ -645,6 +771,7 @@ class AsyncSecureClient:
         (same validation, same body). No network is hit for the build itself when
         the token resolves locally.
         """
+        token_id = _common.resolve_asset_id(asset_id=asset_id, token_id=token_id)
         market_id, outcome = await self._resolve_coordinates(token_id)
         return _trade.build_limit_order(
             token_id=token_id,
@@ -661,7 +788,8 @@ class AsyncSecureClient:
     async def create_market_order(
         self,
         *,
-        token_id: str,
+        asset_id: str | None = None,
+        token_id: str | None = None,
         side: OrderSide,
         amount: Decimal | int | float | str | None = None,
         shares: Decimal | int | float | str | None = None,
@@ -679,6 +807,7 @@ class AsyncSecureClient:
         worst-acceptable-price cap (the BUY/SELL worst-price defaults defined in
         ``_trade``), same ``max_spend`` clamp.
         """
+        token_id = _common.resolve_asset_id(asset_id=asset_id, token_id=token_id)
         market_id, outcome = await self._resolve_coordinates(token_id)
         return _trade.build_market_order(
             token_id=token_id,
@@ -699,7 +828,8 @@ class AsyncSecureClient:
     async def place_limit_order(
         self,
         *,
-        token_id: str,
+        asset_id: str | None = None,
+        token_id: str | None = None,
         price: Decimal | int | float | str,
         size: Decimal | int | float | str,
         side: OrderSide,
@@ -712,6 +842,7 @@ class AsyncSecureClient:
         Async twin of ``SecureClient.place_limit_order``: equivalent to
         ``await post_order(await create_limit_order(...))``.
         """
+        token_id = _common.resolve_asset_id(asset_id=asset_id, token_id=token_id)
         signed = await self.create_limit_order(
             token_id=token_id,
             price=price,
@@ -726,7 +857,8 @@ class AsyncSecureClient:
     async def place_market_order(
         self,
         *,
-        token_id: str,
+        asset_id: str | None = None,
+        token_id: str | None = None,
         side: OrderSide,
         amount: Decimal | int | float | str | None = None,
         shares: Decimal | int | float | str | None = None,
@@ -741,6 +873,7 @@ class AsyncSecureClient:
         Async twin of ``SecureClient.place_market_order``: carries the same
         worst-price-cap guarantee as ``create_market_order``.
         """
+        token_id = _common.resolve_asset_id(asset_id=asset_id, token_id=token_id)
         signed = await self.create_market_order(
             token_id=token_id,
             side=side,
@@ -814,6 +947,43 @@ class AsyncSecureClient:
                 not_canceled[oid] = str(exc)
         return _trade.build_cancel_orders_response(canceled, not_canceled)
 
+    async def send_order_heartbeat(self, *, heartbeat_id: str = "") -> OrderHeartbeat:
+        """Send one order heartbeat and return the id for the next send.
+
+        Mirrors py-sdk 0.14.0's ``send_order_heartbeat``: ``POST
+        /v1/heartbeats`` with ``{"heartbeat_id": ...}`` (empty for the first
+        send) returns ``OrderHeartbeat(heartbeat_id=...)``. The first accepted
+        send arms PolySimulator's dead-man's switch for this API key: if no
+        accepted send arrives within the deadline (10 s by default, like
+        Polymarket), the server cancels the account's open orders. There is no
+        disarm call; stop sending and cancel explicitly on shutdown.
+
+        A stale id raises :class:`~polysim_polymarket.errors.OrderHeartbeatMismatchError`
+        whose ``heartbeat_id`` is the id the server expects. A ``429`` raises
+        ``RateLimitError`` (a ``PolyApiException``, ``retry_after`` set) at once,
+        like py-sdk: the SDK never sleeps on a rate limit or a spent minute
+        window here, since that wait could outlast the deadline. Needs a server with
+        the Polymarket heartbeat contract (the 2.0 API line). An API that still
+        serves the legacy ``interval_ms`` heartbeat rejects the send without
+        registering anything; that raises
+        :class:`~polysim_polymarket.errors.NotSupportedOnPaper` (no dead-man's
+        switch is armed).
+        """
+        body = _account.heartbeat_body(heartbeat_id)
+        try:
+            payload = await self._client._transport.request(
+                "POST", _account.HEARTBEAT_PATH, json_body=body, wait_on_rate_limit=False
+            )
+        except PolyApiException as exc:
+            mismatch = _account.heartbeat_mismatch(exc)
+            if mismatch is not None:
+                raise mismatch from exc
+            legacy = _account.heartbeat_legacy_contract(exc)
+            if legacy is not None:
+                raise legacy from exc
+            raise
+        return _account.adapt_heartbeat(payload)
+
     async def cancel_all(self) -> CancelOrdersResponse:
         """Cancel EVERY open order on the account (``POST /v1/cancel-all``).
 
@@ -825,23 +995,32 @@ class AsyncSecureClient:
         return _trade.adapt_cancel_response(raw)
 
     async def cancel_market_orders(
-        self, *, market: str | None = None, token_id: str | None = None
+        self,
+        *,
+        market: str | None = None,
+        asset_id: str | None = None,
+        token_id: str | None = None,
     ) -> CancelOrdersResponse:
         """Cancel all open orders matching a market/token filter
         (``DELETE /v1/cancel-market-orders``).
 
         Async twin of ``SecureClient.cancel_market_orders``: either ``market`` or
-        ``token_id`` scopes the cancel; at least one is required, else
-        ``UserInputError`` with py-sdk's exact message. A ``token_id`` is first
-        reverse-resolved to its market id (awaited) before the cancel is scoped by
-        that market. Reply adapted via the shared :func:`_trade.adapt_cancel_response`.
+        ``asset_id`` (legacy spelling ``token_id``) scopes the cancel; at least one
+        is required, else ``UserInputError`` with py-sdk 0.8.0's exact message
+        (``"At least one of market or asset_id is required."``). An asset id is
+        first reverse-resolved to its market id (awaited) before the cancel is
+        scoped by that market; when both ``market`` and an asset id are given,
+        PolySimulator can only honour ``market`` (see the sync twin's seam note).
+        Reply adapted via the shared :func:`_trade.adapt_cancel_response`.
         """
-        if market:
-            market_id = market
-        elif token_id:
-            market_id, _ = await self._resolve_coordinates(token_id)
+        resolved_asset = _common.resolve_optional_asset_id(asset_id=asset_id, token_id=token_id)
+        if market is None and resolved_asset is None:
+            raise UserInputError("At least one of market or asset_id is required.")
+        if market is not None:
+            market_id = _common.require_nonempty("market", market)
         else:
-            raise UserInputError("At least one of market or token_id is required.")
+            assert resolved_asset is not None  # narrowed by the guard above
+            market_id, _ = await self._resolve_coordinates(resolved_asset)
         raw = await self._client.cancel_market_orders(market_id)
         return _trade.adapt_cancel_response(raw)
 
@@ -921,13 +1100,17 @@ class AsyncSecureClient:
         amount: int,
         metadata: str | None = None,
     ) -> TransactionHandle:
-        """Split collateral into market or combo positions — PAPER no-op.
+        """Split collateral into a complete set of market positions.
 
         Async twin of ``SecureClient.split_position``. Provide EXACTLY one of
         ``condition_id`` / ``legs`` (the shared :func:`_onchain.require_exactly_one`
         guard, py-sdk's exact message); the combo branch also requires a positive
-        ``amount`` (the shared :func:`_onchain.require_positive_amount`). Returns
-        an async paper handle whose ``await wait()`` resolves instantly.
+        ``amount`` (the shared :func:`_onchain.require_positive_amount`).
+        ``condition_id`` awaits the paper ``POST /v1/split``; a server without the
+        endpoint (404 ``HTTP_404``) keeps the no-op with one warning per client;
+        ``amount=0`` is a local no-op; ``legs`` raises
+        :class:`NotImplementedError` (combos are not simulated). ``await wait()``
+        resolves instantly.
         """
         _onchain.require_exactly_one(
             "Provide exactly one of condition_id or legs",
@@ -938,7 +1121,20 @@ class AsyncSecureClient:
             _onchain.require_positive_amount(
                 amount, "Split amount must be positive for combo positions"
             )
-        return _onchain.paper_async_handle()
+            raise NotSupportedOnPaper("split_position(legs=...)", _onchain.COMBO_NOT_SIMULATED)
+        assert condition_id is not None
+        if _onchain.is_zero_amount(amount):
+            return _onchain.paper_async_handle()
+        try:
+            raw = await self._client.split_position(condition_id, _onchain.usdc_amount(amount))
+        except PolyApiException as exc:
+            if not _onchain.is_route_missing(exc):
+                raise
+            _onchain.warn_paper_noop(
+                self._paper_noop_warned, _onchain.NOOP_SERVER_UNSUPPORTED, "split_position"
+            )
+            return _onchain.paper_async_handle()
+        return _onchain.server_async_handle(raw)
 
     async def merge_positions(
         self,
@@ -948,20 +1144,64 @@ class AsyncSecureClient:
         amount: int | Literal["max"],
         metadata: str | None = None,
     ) -> TransactionHandle:
-        """Merge market or combo positions back into collateral — PAPER no-op.
+        """Merge a complete set of market positions back into collateral.
 
         Async twin of ``SecureClient.merge_positions``. Provide EXACTLY one of
         ``condition_id`` / ``legs`` (the shared :func:`_onchain.require_exactly_one`
-        guard). ``amount`` accepts ``"max"`` for parity. Unlike real py-sdk, paper
-        mode does NOT balance-check the position (the paper position ledger isn't
-        wired into on-chain methods in this gate), so this always succeeds on
-        paper; ``await wait()`` resolves instantly.
+        guard). ``condition_id`` awaits the paper ``POST /v1/merge`` (``amount``
+        in base units of each outcome, or ``"max"``); a server without the
+        endpoint keeps the no-op with one warning per client; ``amount=0`` is a
+        local no-op; ``legs`` raises :class:`NotImplementedError`.
+        ``await wait()`` resolves instantly.
         """
         _onchain.require_exactly_one(
             "Provide exactly one of condition_id or legs",
             condition_id=condition_id,
             legs=legs,
         )
+        if legs is not None:
+            raise NotSupportedOnPaper("merge_positions(legs=...)", _onchain.COMBO_NOT_SIMULATED)
+        assert condition_id is not None
+        if _onchain.is_zero_amount(amount):
+            return _onchain.paper_async_handle()
+        try:
+            raw = await self._client.merge_positions(condition_id, _onchain.usdc_amount(amount))
+        except PolyApiException as exc:
+            if not _onchain.is_route_missing(exc):
+                raise
+            _onchain.warn_paper_noop(
+                self._paper_noop_warned, _onchain.NOOP_SERVER_UNSUPPORTED, "merge_positions"
+            )
+            return _onchain.paper_async_handle()
+        return _onchain.server_async_handle(raw)
+
+    async def merge_multiple_positions(
+        self,
+        *,
+        positions: Sequence[Mapping[str, Any]],
+        metadata: str | None = None,
+    ) -> TransactionHandle:
+        """Merge multiple market or combo positions back into collateral in one
+        batch — PAPER no-op.
+
+        Async twin of ``SecureClient.merge_multiple_positions``. Each entry in
+        ``positions`` is a mapping with EXACTLY ONE of ``position_id``,
+        ``condition_id``, or ``market_id`` plus an optional ``amount``.
+        ``positions`` must be non-empty, else ``UserInputError`` (py-sdk's exact
+        wording). Unlike real py-sdk, paper mode does NOT decode combo position
+        ids, reject mixed market/combo batches, or balance-check the position
+        (the paper position ledger isn't wired into on-chain methods in this
+        gate); ``await wait()`` resolves instantly.
+        """
+        if not positions:
+            raise UserInputError("positions must include at least one merge request")
+        for position in positions:
+            _onchain.require_exactly_one(
+                "Provide exactly one of position_id, condition_id, or market_id",
+                position_id=position.get("position_id"),
+                condition_id=position.get("condition_id"),
+                market_id=position.get("market_id"),
+            )
         return _onchain.paper_async_handle()
 
     async def redeem_positions(
@@ -998,6 +1238,17 @@ class AsyncSecureClient:
         paper handle directly and ``await wait()`` is a ``None``-returning no-op.
         """
         return _onchain.paper_async_deprecated_handle()
+
+    async def get_trading_approvals_state(
+        self, *, wallet: str | None = None
+    ) -> TradingApprovalsState:
+        """Get the account's current on-chain trading-approval state — PAPER stub.
+
+        Async twin of ``SecureClient.get_trading_approvals_state``. Paper
+        trading has no on-chain allowances to lack, so this is an HONEST
+        always-approved read (no network call, no validation of ``wallet``).
+        """
+        return TradingApprovalsState(missing=MissingTradingApprovals(), is_fully_approved=True)
 
     async def setup_gasless_wallet(self) -> AsyncSecureClient:
         """Return this client — PAPER no-op.
@@ -1061,12 +1312,12 @@ class AsyncSecureClient:
         return self._empty_paginator()
 
     async def get_total_earnings_for_user_for_day(
-        self, *, date: str
+        self, *, date: str, sponsored: bool | None = None
     ) -> tuple[TotalUserEarning, ...]:
         """Total reward earnings for the user on a date — PAPER stub (empty tuple).
 
         Async twin of ``SecureClient.get_total_earnings_for_user_for_day``.
-        ``date`` is accepted for parity and inert.
+        ``date`` / ``sponsored`` are accepted for parity and inert.
         """
         return ()
 
@@ -1105,27 +1356,33 @@ class AsyncSecureClient:
         """
         return _EmptyAsyncPaginator()
 
-    # ── builder attribution (NOT simulated — raises NotImplementedError) ──────
+    # ── builder attribution (NOT simulated — raises NotSupportedOnPaper) ─────
     # Async twins of the sync client's builder methods: each mirrors py-sdk's
     # EXACT signature but raises NotImplementedError with the SHARED
     # _onchain.BUILDER_NOT_SIMULATED message — no re-declared string. Builder
     # attribution has no analog on paper.
 
     async def get_builder_volumes(
-        self, *, time_period: BuilderVolumeTimePeriod | None = None
-    ) -> tuple[BuilderVolumeEntry, ...]:
-        """Get builder volume leaderboard entries — NOT simulated on paper.
+        self,
+        *,
+        interval: BuilderVolumeInterval | None = None,
+        bucket_limit: int | None = None,
+    ) -> tuple[BuilderVolumePoint, ...]:
+        """Get builder volume buckets — NOT simulated on paper.
 
-        Async twin of ``SecureClient.get_builder_volumes``; raises
-        :class:`NotImplementedError` (``_onchain.BUILDER_NOT_SIMULATED``).
+        Mirrors py-sdk 0.10.0+'s ``get_builder_volumes(*, interval, bucket_limit)``
+        (returning ``BuilderVolumePoint`` rows) and raises
+        :class:`~polysim_polymarket.errors.NotSupportedOnPaper`: builder
+        attribution is not simulated in PolySimulator paper mode.
         """
-        raise NotImplementedError(_onchain.BUILDER_NOT_SIMULATED)
+        raise NotSupportedOnPaper("get_builder_volumes", _onchain.BUILDER_NOT_SIMULATED)
 
     def list_builder_trades(
         self,
         *,
         builder_code: str,
         market: str | None = None,
+        asset_id: str | None = None,
         token_id: str | None = None,
         id: str | None = None,
         after: str | None = None,
@@ -1139,7 +1396,8 @@ class AsyncSecureClient:
         is synchronous and returns an ``AsyncPaginator``) so the not-simulated
         signal surfaces at call time, exactly as the sync client's does.
         """
-        raise NotImplementedError(_onchain.BUILDER_NOT_SIMULATED)
+        token_id = _common.resolve_optional_asset_id(asset_id=asset_id, token_id=token_id)
+        raise NotSupportedOnPaper("list_builder_trades", _onchain.BUILDER_NOT_SIMULATED)
 
     async def get_builder_fee_rates(self, builder_code: str) -> BuilderFeeRates:
         """Get fee rates for a builder code — NOT simulated on paper.
@@ -1148,21 +1406,19 @@ class AsyncSecureClient:
         ``builder_code``); raises :class:`NotImplementedError`
         (``_onchain.BUILDER_NOT_SIMULATED``).
         """
-        raise NotImplementedError(_onchain.BUILDER_NOT_SIMULATED)
+        raise NotSupportedOnPaper("get_builder_fee_rates", _onchain.BUILDER_NOT_SIMULATED)
 
     def list_builder_leaderboard(
         self,
         *,
-        time_period: LeaderboardTimePeriod | None = None,
-        page_size: int = 20,
-    ) -> AsyncPaginator[Any]:
-        """List builder leaderboard entries — NOT simulated on paper.
+        window: LeaderboardWindow | None = None,
+        page_size: int = 100,
+    ) -> AsyncPaginator[BuilderStanding]:
+        """List builder leaderboard standings — NOT simulated on paper.
 
-        Async twin of ``SecureClient.list_builder_leaderboard``: ``time_period`` is
-        annotated ``LeaderboardTimePeriod`` (py-sdk's own alias for this read) for
-        annotation parity. py-sdk returns an ``AsyncPaginator[LeaderboardEntry]``;
-        the element type belongs to a later leaderboard gate, so the mirror types
-        it ``AsyncPaginator[Any]``. The method raises :class:`NotImplementedError`
-        (``_onchain.BUILDER_NOT_SIMULATED``).
+        Mirrors py-sdk 0.10.0+'s ``list_builder_leaderboard(*, window, page_size)``
+        (the Data API v2 shape, returning ``BuilderStanding`` rows) and raises
+        :class:`~polysim_polymarket.errors.NotSupportedOnPaper`: builder
+        attribution is not simulated in PolySimulator paper mode.
         """
-        raise NotImplementedError(_onchain.BUILDER_NOT_SIMULATED)
+        raise NotSupportedOnPaper("list_builder_leaderboard", _onchain.BUILDER_NOT_SIMULATED)

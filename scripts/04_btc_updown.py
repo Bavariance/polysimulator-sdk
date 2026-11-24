@@ -14,8 +14,6 @@ It places NO orders — copy the ``cid`` / ``token_ids`` it prints into
 Usage:
     POLYSIM_API_KEY=ps_live_… python 04_btc_updown.py [ASSET] [INTERVAL]
     POLYSIM_API_KEY=ps_live_… python 04_btc_updown.py BTC 5M
-    POLYSIM_API_KEY=ps_live_… POLYSIM_BASE_URL=https://staging-api.polysimulator.com \\
-        python 04_btc_updown.py
 """
 
 from __future__ import annotations
@@ -55,9 +53,11 @@ def main() -> int:
         print(f"  condition_id = {window.get('condition_id')}")
         print(f"  start / end  = {window.get('start_date')}  →  {window.get('end_date')}")
         # Strike (the BTC reference price the window resolves against). It is
-        # None on a window that has not opened yet; populated once it's live.
+        # None on a window that has not opened yet, and it can stay None after
+        # the window opens when the upstream feed publishes no threshold for
+        # it, so do not treat None as "not open yet".
         strike = window.get("group_item_threshold")
-        print(f"  strike       = {strike}  (None until the window opens)")
+        print(f"  strike       = {strike}  (None: no price to beat published for this window)")
         print(f"  live_price   = {window.get('live_price')}")
 
         # Outcome tokens live in the nested markets[] array. The list-ish fields

@@ -33,9 +33,14 @@ def test_get_builder_volumes_not_implemented(client: SecureClient) -> None:
         client.get_builder_volumes()
 
 
-def test_get_builder_volumes_with_time_period_not_implemented(client: SecureClient) -> None:
-    with pytest.raises(NotImplementedError, match="paper mode"):
-        client.get_builder_volumes(time_period="WEEK")
+def test_get_builder_volumes_with_interval_not_supported(client: SecureClient) -> None:
+    """0.10+ signature (``interval`` / ``bucket_limit``); raises NotSupportedOnPaper."""
+    from polysim_polymarket import NotSupportedOnPaper
+
+    with pytest.raises(NotSupportedOnPaper, match="paper mode") as exc:
+        client.get_builder_volumes(interval="week", bucket_limit=3)
+    assert exc.value.method == "get_builder_volumes"
+    assert isinstance(exc.value, NotImplementedError)
 
 
 def test_list_builder_trades_not_implemented(client: SecureClient) -> None:
@@ -74,21 +79,39 @@ def test_builder_types_importable_from_root() -> None:
     """``from polysim_polymarket import BuilderFeeRates`` etc. resolve (drop-in)."""
     from polysim_polymarket import (
         BuilderFeeRates,
+        BuilderStanding,
         BuilderTrade,
-        BuilderVolumeEntry,
-        BuilderVolumeTimePeriod,
-        LeaderboardTimePeriod,
+        BuilderVolumeInterval,
+        BuilderVolumePoint,
+        LeaderboardWindow,
     )
 
     assert isinstance(BuilderFeeRates, type)
     assert isinstance(BuilderTrade, type)
-    assert isinstance(BuilderVolumeEntry, type)
-    # BuilderVolumeTimePeriod / LeaderboardTimePeriod are Literal aliases, not
-    # classes — just resolve. py-sdk keeps them as two separate aliases (the
-    # leaderboard read is annotated with LeaderboardTimePeriod), so the mirror
-    # carries both for annotation-string parity.
-    assert BuilderVolumeTimePeriod is not None
-    assert LeaderboardTimePeriod is not None
+    assert isinstance(BuilderStanding, type)
+    assert isinstance(BuilderVolumePoint, type)
+    # Literal aliases (py-sdk 0.10.0+), not classes — just resolve.
+    assert BuilderVolumeInterval is not None
+    assert LeaderboardWindow is not None
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("BuilderVolumeEntry", "BuilderVolumePoint"),
+        ("BuilderVolumeTimePeriod", "BuilderVolumeInterval"),
+        ("LeaderboardTimePeriod", "LeaderboardWindow"),
+    ],
+)
+def test_removed_builder_names_still_import_with_a_deprecation_warning(old: str, new: str) -> None:
+    """py-sdk 0.10.0 removed these; the mirror keeps them for one minor version."""
+    import polysim_polymarket
+    from polysim_polymarket import models
+
+    with pytest.warns(DeprecationWarning, match=new):
+        value = getattr(polysim_polymarket, old)
+    assert value is getattr(models, old)
+    assert old not in polysim_polymarket.__all__
 
 
 # ── RFQ types are importable from the package root ───────────────────────────

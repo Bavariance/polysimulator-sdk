@@ -25,14 +25,24 @@ from polysim_polymarket.errors import UserInputError
 MIRROR_HOST = "https://guard.parity.test"
 API_KEY = "ps_live_guardkey"
 
-# (method name, the bare-string-rejection message, the empty-sequence message)
+# py-sdk 0.8.0 moved these guards into ``_internal.actions.exchange_asset`` and
+# changed the wording in two ways that a message-exact mirror has to track:
+#   1. the trailing period was DROPPED from both plural messages, and
+#   2. the message now names whichever keyword the CALLER used, so passing
+#      ``asset_ids=`` yields "asset_ids must be ..." and ``token_ids=`` yields
+#      "token_ids must be ...".
+# ``_MESSAGE_FIELD`` below is that keyword, parametrized over both call styles.
 PLURAL_TOKEN_METHODS = [
-    ("get_order_books", "token_ids must be a sequence of strings, not a single string."),
-    ("get_midpoints", "token_ids must be a sequence of strings, not a single string."),
-    ("get_spreads", "token_ids must be a sequence of strings, not a single string."),
-    ("get_last_trade_prices", "token_ids must be a sequence of strings, not a single string."),
+    ("get_order_books", "{field} must be a sequence of strings, not a single string"),
+    ("get_midpoints", "{field} must be a sequence of strings, not a single string"),
+    ("get_spreads", "{field} must be a sequence of strings, not a single string"),
+    ("get_last_trade_prices", "{field} must be a sequence of strings, not a single string"),
 ]
-EMPTY_TOKEN_MESSAGE = "token_ids must be a non-empty sequence."
+EMPTY_TOKEN_MESSAGE = "{field} must be a non-empty sequence"
+
+# Both plural spellings py-sdk 0.8.0 accepts: the canonical ``asset_ids`` and the
+# retained-for-compat ``token_ids``. Every guard test runs over both.
+PLURAL_KEYWORDS = ["asset_ids", "token_ids"]
 
 
 @pytest.fixture
@@ -43,27 +53,58 @@ def mirror_client():
     c.close()
 
 
+@pytest.mark.parametrize("keyword", PLURAL_KEYWORDS)
 @pytest.mark.parametrize("method, bare_message", PLURAL_TOKEN_METHODS)
-def test_plural_token_rejects_bare_string(mirror_client, method, bare_message):
-    """A bare ``str`` token_ids raises ``UserInputError`` (no char-iteration)."""
+def test_plural_token_rejects_bare_string(mirror_client, method, bare_message, keyword):
+    """A bare ``str`` asset_ids/token_ids raises ``UserInputError`` (no char-iteration)."""
     with pytest.raises(UserInputError) as excinfo:
-        getattr(mirror_client, method)(token_ids="711")
-    assert str(excinfo.value) == bare_message
+        getattr(mirror_client, method)(**{keyword: "711"})
+    assert str(excinfo.value) == bare_message.format(field=keyword)
 
 
+@pytest.mark.parametrize("keyword", PLURAL_KEYWORDS)
 @pytest.mark.parametrize("method, _bare_message", PLURAL_TOKEN_METHODS)
-def test_plural_token_rejects_bytes(mirror_client, method, _bare_message):
-    """A bare ``bytes`` token_ids is rejected the same as ``str``."""
+def test_plural_token_rejects_bytes(mirror_client, method, _bare_message, keyword):
+    """A bare ``bytes`` asset_ids/token_ids is rejected the same as ``str``."""
     with pytest.raises(UserInputError):
-        getattr(mirror_client, method)(token_ids=b"711")
+        getattr(mirror_client, method)(**{keyword: b"711"})
+
+
+@pytest.mark.parametrize("keyword", PLURAL_KEYWORDS)
+@pytest.mark.parametrize("method, _bare_message", PLURAL_TOKEN_METHODS)
+def test_plural_token_rejects_empty(mirror_client, method, _bare_message, keyword):
+    """An empty asset_ids/token_ids sequence raises ``UserInputError``."""
+    with pytest.raises(UserInputError) as excinfo:
+        getattr(mirror_client, method)(**{keyword: []})
+    assert str(excinfo.value) == EMPTY_TOKEN_MESSAGE.format(field=keyword)
 
 
 @pytest.mark.parametrize("method, _bare_message", PLURAL_TOKEN_METHODS)
-def test_plural_token_rejects_empty(mirror_client, method, _bare_message):
-    """An empty token_ids sequence raises ``UserInputError``."""
+def test_plural_rejects_both_keywords(mirror_client, method, _bare_message):
+    """Passing BOTH asset_ids and token_ids is mutually exclusive (py-sdk 0.8.0)."""
     with pytest.raises(UserInputError) as excinfo:
-        getattr(mirror_client, method)(token_ids=[])
-    assert str(excinfo.value) == EMPTY_TOKEN_MESSAGE
+        getattr(mirror_client, method)(asset_ids=["a"], token_ids=["b"])
+    assert str(excinfo.value) == "asset_ids and token_ids are mutually exclusive"
+
+
+@pytest.mark.parametrize("method, _bare_message", PLURAL_TOKEN_METHODS)
+def test_plural_rejects_neither_keyword(mirror_client, method, _bare_message):
+    """Passing NEITHER asset_ids nor token_ids raises py-sdk 0.8.0's message."""
+    with pytest.raises(UserInputError) as excinfo:
+        getattr(mirror_client, method)()
+    assert str(excinfo.value) == "Provide exactly one of asset_ids or token_ids"
+
+
+@pytest.mark.parametrize("keyword", PLURAL_KEYWORDS)
+@pytest.mark.parametrize("method, _bare_message", PLURAL_TOKEN_METHODS)
+def test_plural_element_errors_name_the_index(mirror_client, method, _bare_message, keyword):
+    """A bad element names ``<field>[<index>]``, matching py-sdk 0.8.0."""
+    with pytest.raises(UserInputError) as excinfo:
+        getattr(mirror_client, method)(**{keyword: ["ok", ""]})
+    assert str(excinfo.value) == f"{keyword}[1] is required"
+    with pytest.raises(UserInputError) as excinfo:
+        getattr(mirror_client, method)(**{keyword: ["ok", 7]})
+    assert str(excinfo.value) == f"{keyword}[1] must be a string, got int."
 
 
 def test_get_prices_rejects_bare_string(mirror_client):
@@ -83,18 +124,38 @@ def test_get_prices_rejects_empty(mirror_client):
 # ── parity against the real py-sdk ───────────────────────────────────────────
 
 
+@pytest.mark.parametrize("keyword", PLURAL_KEYWORDS)
 @pytest.mark.parametrize("method, bare_message", PLURAL_TOKEN_METHODS)
-def test_plural_token_bare_string_matches_real_sdk(mirror_client, method, bare_message):
+def test_plural_token_bare_string_matches_real_sdk(mirror_client, method, bare_message, keyword):
     """The mirror raises the SAME UserInputError type + message as real py-sdk."""
     polymarket = pytest.importorskip("polymarket")
     real = polymarket.clients.public.PublicClient()
     try:
         with pytest.raises(Exception) as real_exc:
-            getattr(real, method)(token_ids="711")
+            getattr(real, method)(**{keyword: "711"})
         with pytest.raises(Exception) as mirror_exc:
-            getattr(mirror_client, method)(token_ids="711")
+            getattr(mirror_client, method)(**{keyword: "711"})
         assert type(real_exc.value).__name__ == type(mirror_exc.value).__name__ == "UserInputError"
-        assert str(real_exc.value) == str(mirror_exc.value) == bare_message
+        assert str(real_exc.value) == str(mirror_exc.value) == bare_message.format(field=keyword)
+    finally:
+        real.close()
+
+
+@pytest.mark.parametrize("method, _bare_message", PLURAL_TOKEN_METHODS)
+def test_plural_mutual_exclusion_matches_real_sdk(mirror_client, method, _bare_message):
+    """Both-keywords and neither-keyword rejections match real py-sdk verbatim."""
+    polymarket = pytest.importorskip("polymarket")
+    real = polymarket.clients.public.PublicClient()
+    try:
+        for kwargs in ({"asset_ids": ["a"], "token_ids": ["b"]}, {}):
+            with pytest.raises(Exception) as real_exc:
+                getattr(real, method)(**kwargs)
+            with pytest.raises(Exception) as mirror_exc:
+                getattr(mirror_client, method)(**kwargs)
+            assert (
+                type(real_exc.value).__name__ == type(mirror_exc.value).__name__ == "UserInputError"
+            )
+            assert str(real_exc.value) == str(mirror_exc.value)
     finally:
         real.close()
 

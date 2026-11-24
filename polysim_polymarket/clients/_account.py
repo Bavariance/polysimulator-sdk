@@ -20,11 +20,20 @@ from collections.abc import Sequence
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from polysim_polymarket.errors import UnexpectedResponseError, UserInputError
+from polysim_polymarket.errors import (
+    NotSupportedOnPaper,
+    OrderHeartbeatMismatchError,
+    PolyApiException,
+    RequestRejectedError,
+    UnexpectedResponseError,
+    UserInputError,
+)
 from polysim_polymarket.models import (
     BalanceAllowance,
     ClobTrade,
     OpenOrder,
+    OrderHeartbeat,
+    _require_nonempty,
 )
 from polysim_polymarket.pagination import Page
 
@@ -160,8 +169,7 @@ def adapt_conditional_balance(
 ) -> BalanceAllowance:
     """Adapt the open-positions list onto a CONDITIONAL ``BalanceAllowance``.
 
-    Resolution of the CodeRabbit/Codex disagreement: the real py-sdk's
-    ``get_balance_allowance`` for ``asset_type='CONDITIONAL'`` returns the
+    The real py-sdk's ``get_balance_allowance`` for ``asset_type='CONDITIONAL'`` returns the
     **conditional TOKEN** balance the server holds for that ``token_id`` (the
     position's share count), NOT collateral cash. PolySimulator is paper trading
     with no on-chain CTF balance, so the faithful analog is the open position's
@@ -207,6 +215,44 @@ def adapt_open_order(raw: Any) -> OpenOrder:
         return OpenOrder.model_validate(raw)
     except (TypeError, ValueError) as error:
         raise UnexpectedResponseError("order response did not match expected shape") from error
+
+
+#: Statuses ``GET /v1/orders/{order_id}`` answers for an id the account does not
+#: hold: ``404`` for an unknown or foreign id, ``422`` for an id that is not one
+#: of PolySimulator's integer ids (a Polymarket ``0x`` hash can never exist here).
+_ORDER_NOT_FOUND_STATUSES = frozenset({404, 422})
+
+
+def order_not_found(order_id: str) -> RequestRejectedError:
+    """py-sdk 0.20.1's error for an order the account does not hold."""
+    return RequestRejectedError(f"Order {order_id} not found", status=404)
+
+
+def order_lookup_error(order_id: str, error: PolyApiException) -> PolyApiException:
+    """Map a failed ``GET /v1/orders/{order_id}`` onto py-sdk's ``get_order`` error.
+
+    py-sdk 0.20.1 raises ``RequestRejectedError("Order <id> not found",
+    status=404)`` when the CLOB answers ``null`` for the id, including when the
+    order belongs to another account. PolySimulator answers those cases with a
+    404 (or a 422 for a non-integer id), so both become that same error; any
+    other failure is returned unchanged for the caller to re-raise.
+    """
+    if error.status_code in _ORDER_NOT_FOUND_STATUSES:
+        not_found = order_not_found(order_id)
+        not_found.payload = dict(error.payload)
+        return not_found
+    return error
+
+
+def parse_open_order(raw: Any, *, order_id: str) -> OpenOrder:
+    """``adapt_open_order`` with py-sdk 0.20.1's ``null`` -> not-found rule.
+
+    The transport wraps a non-object JSON body as ``{"_list": <value>}``, so a
+    ``null`` answer arrives as ``{"_list": None}``.
+    """
+    if raw is None or raw == {"_list": None}:
+        raise order_not_found(order_id)
+    return adapt_open_order(raw)
 
 
 def adapt_clob_trade(raw: Any) -> ClobTrade:
@@ -261,3 +307,81 @@ def adapt_open_orders_page(envelope: Any) -> Page[OpenOrder]:
 def adapt_account_trades_page(envelope: Any) -> Page[ClobTrade]:
     """Map a PolySim ``/data/trades`` envelope onto a ``Page[ClobTrade]``."""
     return _page_from_envelope(envelope, adapt_clob_trade, "account trades")
+
+
+# ── order heartbeats (py-sdk 0.14.0 ``send_order_heartbeat``) ──────────────
+
+#: PolySimulator route for the Polymarket heartbeat contract.
+HEARTBEAT_PATH = "/v1/heartbeats"
+
+
+def heartbeat_body(heartbeat_id: object) -> dict[str, str]:
+    """py-sdk's ``build_send_order_heartbeat_request`` validation + body."""
+    if type(heartbeat_id) is not str:
+        raise UserInputError(
+            "heartbeat_id must be a string; use an empty string for the first send."
+        )
+    return {"heartbeat_id": heartbeat_id}
+
+
+def adapt_heartbeat(payload: Any) -> OrderHeartbeat:
+    """Parse ``{"heartbeat_id": "<id>"}``; anything else is ``UnexpectedResponseError``."""
+    try:
+        return OrderHeartbeat.model_validate(payload)
+    except (TypeError, ValueError) as error:
+        raise UnexpectedResponseError(
+            "order heartbeat response did not match expected shape"
+        ) from error
+
+
+#: py-sdk's ``OrderHeartbeatMismatchResponse.error_msg`` literal.
+HEARTBEAT_MISMATCH_MSG = "Invalid Heartbeat ID"
+
+
+def heartbeat_mismatch(exc: Exception) -> OrderHeartbeatMismatchError | None:
+    """Map the server's 400 ``{error_msg, heartbeat_id}`` onto py-sdk's error, else ``None``.
+
+    Like py-sdk's ``OrderHeartbeatMismatchResponse``, both the exact
+    ``error_msg`` marker and a string ``heartbeat_id`` are required: any other
+    400 that happens to carry a ``heartbeat_id`` stays a plain
+    ``PolyApiException`` rather than advising a retry with that id.
+    """
+    payload = getattr(exc, "payload", None)
+    if getattr(exc, "status_code", None) != 400 or not isinstance(payload, dict):
+        return None
+    if payload.get("error_msg") != HEARTBEAT_MISMATCH_MSG:
+        return None
+    expected = payload.get("heartbeat_id")
+    if not isinstance(expected, str):
+        return None
+    return OrderHeartbeatMismatchError(expected, payload=payload)
+
+
+def heartbeat_legacy_contract(exc: Exception) -> NotSupportedOnPaper | None:
+    """``NotSupportedOnPaper`` when the server only speaks the pre-2.0 heartbeat contract.
+
+    PolySimulator's API before the Polymarket heartbeat contract takes
+    ``{"interval_ms": ...}`` and answers ``{"ok", "expires_at_ms"}``; it 422s
+    the ``{"heartbeat_id": ...}`` body naming the missing ``interval_ms``. No
+    registration was made, so the dead-man's switch is NOT armed: say so
+    plainly instead of surfacing a validation error that reads like a bug in
+    the caller's input. Any other error returns ``None``.
+    """
+    if getattr(exc, "status_code", None) != 422:
+        return None
+    detail = f"{getattr(exc, 'payload', None)!r} {exc}"
+    if "interval_ms" not in detail:
+        return None
+    return NotSupportedOnPaper(
+        "send_order_heartbeat",
+        "this PolySimulator API still serves the legacy interval_ms heartbeat, "
+        "not Polymarket's heartbeat_id contract; no heartbeat was registered "
+        "and open orders are NOT protected by a dead-man's switch",
+    )
+
+
+def require_market_for_asset_filter(market: object) -> None:
+    """py-sdk 0.20.0: filtering open orders by asset needs a nonblank ``market``."""
+    if market is None or not _require_nonempty("market", market).strip():
+        raise UserInputError("market is required when filtering by asset_id or token_id.")
+

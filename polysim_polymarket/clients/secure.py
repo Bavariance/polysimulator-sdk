@@ -64,35 +64,44 @@ stays put.
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime
 from decimal import Decimal
 from types import TracebackType
 from typing import Any, Literal
 
-from polysim_polymarket.clients import _account, _onchain, _trade
+from polysim_polymarket.clients import _account, _common, _onchain, _trade
+from polysim_polymarket.clients._not_supported import SecureClientNotSupported
 from polysim_polymarket.clients.public import PublicClient
 from polysim_polymarket.environments import PRODUCTION, Environment
-from polysim_polymarket.errors import PolyApiException, UserInputError
+from polysim_polymarket.errors import (
+    NotSupportedOnPaper,
+    PolyApiException,
+    UserInputError,
+)
 from polysim_polymarket.models import (
     ApiKeyCreds,
     AssetType,
     BalanceAllowance,
     BuilderFeeRates,
+    BuilderStanding,
     BuilderTrade,
-    BuilderVolumeEntry,
-    BuilderVolumeTimePeriod,
+    BuilderVolumeInterval,
+    BuilderVolumePoint,
     CancelOrdersResponse,
     ClobTrade,
     CurrentReward,
     LastTradePrice,
     LastTradePriceForToken,
-    LeaderboardTimePeriod,
+    LeaderboardWindow,
     Market,
     MarketOrderType,
     MarketReward,
+    MissingTradingApprovals,
     Notification,
     OpenOrder,
     OrderBook,
+    OrderHeartbeat,
     OrderResponse,
     OrderSide,
     PriceHistoryInterval,
@@ -101,6 +110,7 @@ from polysim_polymarket.models import (
     RewardsPercentages,
     SignedOrder,
     TotalUserEarning,
+    TradingApprovalsState,
     UserEarning,
     UserRewardsEarning,
 )
@@ -117,7 +127,7 @@ from polysim_polymarket.pagination import Page, Paginator, _EmptyPaginator
 SyncTransactionHandle = _onchain.SyncTransactionHandle
 
 
-class SecureClient:
+class SecureClient(SecureClientNotSupported):
     """Authenticated Polymarket-compatible client over the PolySim paper API.
 
     Holds an internal :class:`~polysim_polymarket.clients.public.PublicClient`
@@ -162,6 +172,8 @@ class SecureClient:
         # token-id -> (market_id, outcome) reverse-resolution cache, populated
         # lazily for real-Polymarket outcome-token ids on the order paths.
         self._token_coordinates: dict[str, tuple[str, str]] = {}
+        # Which paper no-op warnings (split/merge) this client already logged.
+        self._paper_noop_warned: set[str] = set()
 
     # ── alternate constructor (real-PM parity) ──────────────────────────────
 
@@ -177,16 +189,18 @@ class SecureClient:
         nonce: int = 0,
         host: str | None = None,
         logger: logging.Logger | None = None,
+        on_rate_limit_update: Callable[..., object] | None = None,
         **_ignored: Any,
     ) -> SecureClient:
         """Create an authenticated client, mirroring py-sdk's ``SecureClient.create``.
 
         On real Polymarket this derives HMAC credentials from ``private_key`` (an
         on-chain signature). PolySimulator is paper trading, so ``private_key`` /
-        ``wallet`` / ``nonce`` / ``logger`` and the on-chain kwargs are
-        accepted-and-inert — the ``api_key`` (or ``POLYSIM_API_KEY`` env) is what
-        authenticates. A bot ports by deleting the on-chain prelude and swapping
-        the import prefix; this call site otherwise stays put.
+        ``wallet`` / ``nonce`` / ``logger`` / ``on_rate_limit_update`` and the
+        on-chain kwargs are accepted-and-inert — the ``api_key`` (or
+        ``POLYSIM_API_KEY`` env) is what authenticates. A bot ports by deleting
+        the on-chain prelude and swapping the import prefix; this call site
+        otherwise stays put.
         """
         return cls(
             environment,
@@ -203,7 +217,12 @@ class SecureClient:
 
         A **property** (not a method), mirroring py-sdk's
         ``SecureClient.environment`` so a ported bot reads
-        ``client.environment.clob_url`` without the call parens.
+        ``client.environment.name`` without the call parens — the ONE field
+        real py-sdk 0.7.1 still exposes publicly on ``Environment``. Reading
+        any other field (e.g. ``client.environment.clob_url``) is a
+        **paper-mode-only** convenience: on real Polymarket 0.7.1,
+        ``Environment`` is opaque and every other field lives behind a
+        private ``_config`` (see :mod:`polysim_polymarket.environments`).
         """
         return self._environment
 
@@ -239,25 +258,46 @@ class SecureClient:
     # straight delegation to the composed PublicClient, so behaviour is identical
     # by construction — same validation guards, same _common logic, same models.
 
-    def get_order_book(self, *, token_id: str) -> OrderBook:
+    def get_order_book(
+        self,
+        *,
+        asset_id: str | None = None,
+        token_id: str | None = None,
+    ) -> OrderBook:
         """Get the order book for a token. Shares ``PublicClient.get_order_book``."""
-        return self._public.get_order_book(token_id=token_id)
+        return self._public.get_order_book(asset_id=asset_id, token_id=token_id)
 
-    def get_order_books(self, *, token_ids: Sequence[str]) -> tuple[OrderBook, ...]:
+    def get_order_books(
+        self,
+        *,
+        asset_ids: Sequence[str] | None = None,
+        token_ids: Sequence[str] | None = None,
+    ) -> tuple[OrderBook, ...]:
         """Get order books for multiple tokens. Shares ``PublicClient.get_order_books``."""
-        return self._public.get_order_books(token_ids=token_ids)
+        return self._public.get_order_books(asset_ids=asset_ids, token_ids=token_ids)
 
-    def get_midpoint(self, *, token_id: str) -> Decimal:
+    def get_midpoint(self, *, asset_id: str | None = None, token_id: str | None = None) -> Decimal:
         """Get the midpoint price for a token. Shares ``PublicClient.get_midpoint``."""
-        return self._public.get_midpoint(token_id=token_id)
+        return self._public.get_midpoint(asset_id=asset_id, token_id=token_id)
 
-    def get_midpoints(self, *, token_ids: Sequence[str]) -> dict[str, Decimal]:
+    def get_midpoints(
+        self,
+        *,
+        asset_ids: Sequence[str] | None = None,
+        token_ids: Sequence[str] | None = None,
+    ) -> dict[str, Decimal]:
         """Get midpoint prices for multiple tokens. Shares ``PublicClient.get_midpoints``."""
-        return self._public.get_midpoints(token_ids=token_ids)
+        return self._public.get_midpoints(asset_ids=asset_ids, token_ids=token_ids)
 
-    def get_price(self, *, token_id: str, side: OrderSide) -> Decimal:
+    def get_price(
+        self,
+        *,
+        asset_id: str | None = None,
+        token_id: str | None = None,
+        side: OrderSide,
+    ) -> Decimal:
         """Get the executable price for a token side. Shares ``PublicClient.get_price``."""
-        return self._public.get_price(token_id=token_id, side=side)
+        return self._public.get_price(asset_id=asset_id, token_id=token_id, side=side)
 
     def get_prices(
         self, *, requests: Sequence[PriceRequest]
@@ -265,35 +305,77 @@ class SecureClient:
         """Get prices for multiple token-side requests. Shares ``PublicClient.get_prices``."""
         return self._public.get_prices(requests=requests)
 
-    def get_spread(self, *, token_id: str) -> Decimal:
+    def get_spread(self, *, asset_id: str | None = None, token_id: str | None = None) -> Decimal:
         """Get the bid-ask spread for a token. Shares ``PublicClient.get_spread``."""
-        return self._public.get_spread(token_id=token_id)
+        return self._public.get_spread(asset_id=asset_id, token_id=token_id)
 
-    def get_spreads(self, *, token_ids: Sequence[str]) -> dict[str, Decimal]:
+    def get_spreads(
+        self,
+        *,
+        asset_ids: Sequence[str] | None = None,
+        token_ids: Sequence[str] | None = None,
+    ) -> dict[str, Decimal]:
         """Get bid-ask spreads for multiple tokens. Shares ``PublicClient.get_spreads``."""
-        return self._public.get_spreads(token_ids=token_ids)
+        return self._public.get_spreads(asset_ids=asset_ids, token_ids=token_ids)
 
-    def get_last_trade_price(self, *, token_id: str) -> LastTradePrice:
-        """Get the most recent trade price for a token. Shares the public singular."""
-        return self._public.get_last_trade_price(token_id=token_id)
+    def get_last_trade_price(
+        self,
+        *,
+        asset_id: str | None = None,
+        token_id: str | None = None,
+    ) -> LastTradePrice | None:
+        """Get the most recent trade price for a token. Shares the public singular.
+
+        Returns ``None`` when the token has no trade history (py-sdk 0.6.0's fix
+        — see ``PublicClient.get_last_trade_price``).
+        """
+        return self._public.get_last_trade_price(asset_id=asset_id, token_id=token_id)
 
     def get_last_trade_prices(
-        self, *, token_ids: Sequence[str]
+        self,
+        *,
+        asset_ids: Sequence[str] | None = None,
+        token_ids: Sequence[str] | None = None,
     ) -> tuple[LastTradePriceForToken, ...]:
         """Get the most recent trade prices for multiple tokens. Shares the public plural."""
-        return self._public.get_last_trade_prices(token_ids=token_ids)
+        return self._public.get_last_trade_prices(asset_ids=asset_ids, token_ids=token_ids)
+
+    def list_price_history(
+        self,
+        *,
+        asset_id: str,
+        interval: PriceHistoryInterval | None = None,
+        start: int | datetime | None = None,
+        end: int | datetime | None = None,
+        as_of: int | datetime | None = None,
+        bucket_seconds: int | None = None,
+        page_size: int | None = None,
+    ) -> Paginator[PriceHistoryPoint]:
+        """List historical prices. Shares the public ``list_price_history``."""
+        return self._public.list_price_history(
+            asset_id=asset_id,
+            interval=interval,
+            start=start,
+            end=end,
+            as_of=as_of,
+            bucket_seconds=bucket_seconds,
+            page_size=page_size,
+        )
 
     def get_price_history(
         self,
         *,
-        token_id: str,
+        asset_id: str | None = None,
+        token_id: str | None = None,
         start_ts: int | None = None,
         end_ts: int | None = None,
         fidelity: int | None = None,
         interval: PriceHistoryInterval | None = None,
     ) -> tuple[PriceHistoryPoint, ...]:
-        """Get historical price points for a token. Shares ``PublicClient.get_price_history``."""
-        return self._public.get_price_history(
+        """Deprecated alias of :meth:`list_price_history` (see the public client)."""
+        _common.warn_get_price_history_deprecated()
+        return self._public._price_history_legacy(
+            asset_id=asset_id,
             token_id=token_id,
             start_ts=start_ts,
             end_ts=end_ts,
@@ -304,7 +386,8 @@ class SecureClient:
     def estimate_market_price(
         self,
         *,
-        token_id: str,
+        asset_id: str | None = None,
+        token_id: str | None = None,
         side: OrderSide,
         amount: Decimal | int | float | str | None = None,
         shares: Decimal | int | float | str | None = None,
@@ -315,6 +398,7 @@ class SecureClient:
         Shares ``PublicClient.estimate_market_price``.
         """
         return self._public.estimate_market_price(
+            asset_id=asset_id,
             token_id=token_id,
             side=side,
             amount=amount,
@@ -345,8 +429,8 @@ class SecureClient:
         condition_ids: str | Sequence[str] | None = None,
         cyom: bool | None = None,
         decimalized: bool | None = None,
-        end_date_max: str | None = None,
-        end_date_min: str | None = None,
+        end_date_max: str | datetime | None = None,
+        end_date_min: str | datetime | None = None,
         game_id: str | None = None,
         ids: int | Sequence[int] | None = None,
         include_tag: bool | None = None,
@@ -355,18 +439,22 @@ class SecureClient:
         locale: str | None = None,
         market_maker_addresses: str | Sequence[str] | None = None,
         order: str | None = None,
+        onchain_event_ids: str | Sequence[str] | None = None,
         position_ids: str | Sequence[str] | None = None,
         question_ids: str | Sequence[str] | None = None,
         related_tags: bool | None = None,
+        request_ids: str | Sequence[str] | None = None,
+        resolution_status: str | None = None,
         rfq_enabled: bool | None = None,
         rewards_min_size: float | None = None,
         slug: str | Sequence[str] | None = None,
         sports_market_types: str | Sequence[str] | None = None,
-        start_date_max: str | None = None,
-        start_date_min: str | None = None,
+        start_date_max: str | datetime | None = None,
+        start_date_min: str | datetime | None = None,
         tag_id: int | None = None,
         tag_match: str | None = None,
         uma_resolution_status: str | None = None,
+        version: str | Sequence[str] | None = None,
         volume_num_max: float | None = None,
         volume_num_min: float | None = None,
         page_size: int = 20,
@@ -389,9 +477,12 @@ class SecureClient:
             locale=locale,
             market_maker_addresses=market_maker_addresses,
             order=order,
+            onchain_event_ids=onchain_event_ids,
             position_ids=position_ids,
             question_ids=question_ids,
             related_tags=related_tags,
+            request_ids=request_ids,
+            resolution_status=resolution_status,
             rfq_enabled=rfq_enabled,
             rewards_min_size=rewards_min_size,
             slug=slug,
@@ -401,6 +492,7 @@ class SecureClient:
             tag_id=tag_id,
             tag_match=tag_match,
             uma_resolution_status=uma_resolution_status,
+            version=version,
             volume_num_max=volume_num_max,
             volume_num_min=volume_num_min,
             page_size=page_size,
@@ -442,7 +534,11 @@ class SecureClient:
     # ── account / liveness reads ────────────────────────────────────────────
 
     def get_balance_allowance(
-        self, *, asset_type: AssetType, token_id: str | None = None
+        self,
+        *,
+        asset_type: AssetType,
+        asset_id: str | None = None,
+        token_id: str | None = None,
     ) -> BalanceAllowance:
         """Get balance and allowance information for an asset.
 
@@ -464,6 +560,7 @@ class SecureClient:
         Paper trading has no on-chain allowance, so ``allowances`` is empty —
         matching the v1 mirror's "no allowance on paper" semantics.
         """
+        token_id = _common.resolve_optional_asset_id(asset_id=asset_id, token_id=token_id)
         _account.validate_asset_type(asset_type)
         if asset_type == "CONDITIONAL":
             if not token_id:
@@ -497,21 +594,30 @@ class SecureClient:
     # ── authenticated order reads ───────────────────────────────────────────
 
     def get_order(self, *, order_id: str) -> OpenOrder:
-        """Get one open order for the authenticated account.
+        """Get one order for the authenticated account, in any status.
 
         Mirrors py-sdk's ``SecureClient.get_order`` (returns :class:`OpenOrder`).
         Reads PolySimulator's ``GET /v1/orders/{order_id}`` via the v1 mirror's
         proven order delegation and adapts the row onto py-sdk's ``OpenOrder``
         shape. An empty ``order_id`` raises ``UserInputError`` (py-sdk's guard)
-        before any read.
+        before any read. Like py-sdk 0.20.1, an id the account has no order for
+        (unknown, another account's, or not a PolySimulator id) raises
+        ``RequestRejectedError("Order <id> not found", status=404)``.
         """
         validated = _account.require_nonempty("order_id", order_id)
-        raw = self._client.get_order(validated)
-        return _account.adapt_open_order(raw)
+        try:
+            raw = self._client.get_order(validated)
+        except PolyApiException as error:
+            mapped = _account.order_lookup_error(validated, error)
+            if mapped is error:
+                raise
+            raise mapped from error
+        return _account.parse_open_order(raw, order_id=validated)
 
     def list_open_orders(
         self,
         *,
+        asset_id: str | None = None,
         token_id: str | None = None,
         id: str | None = None,
         market: str | None = None,
@@ -524,9 +630,16 @@ class SecureClient:
         mirror's ``get_orders`` walks — and adapts each row onto ``OpenOrder``.
         Filters (``token_id`` -> ``asset_id`` / ``id`` / ``market``) forward
         server-side, matching py-sdk's filter names + the v1 mirror's forwarding.
+
+        Since py-sdk 0.20.0 an ``asset_id`` (or deprecated ``token_id``) filter
+        needs the market condition id in ``market``: without it the paginator
+        raises ``UserInputError`` when it fetches a page, exactly like py-sdk.
         """
+        token_id = _common.resolve_optional_asset_id(asset_id=asset_id, token_id=token_id)
 
         def fetch(cursor: str | None) -> Page[OpenOrder]:
+            if token_id is not None:
+                _account.require_market_for_asset_filter(market)
             envelope = self._client.data_orders(
                 id=id,
                 market=market,
@@ -541,6 +654,7 @@ class SecureClient:
     def list_account_trades(
         self,
         *,
+        asset_id: str | None = None,
         token_id: str | None = None,
         id: str | None = None,
         market: str | None = None,
@@ -559,6 +673,7 @@ class SecureClient:
         for py-sdk signature parity; PolySimulator's data-trades endpoint has no
         analog for them, so they are ignored (documented seam).
         """
+        token_id = _common.resolve_optional_asset_id(asset_id=asset_id, token_id=token_id)
 
         def fetch(cursor: str | None) -> Page[ClobTrade]:
             envelope = self._client.data_trades(
@@ -607,7 +722,8 @@ class SecureClient:
     def create_limit_order(
         self,
         *,
-        token_id: str,
+        asset_id: str | None = None,
+        token_id: str | None = None,
         price: Decimal | int | float | str,
         size: Decimal | int | float | str,
         side: OrderSide,
@@ -624,6 +740,7 @@ class SecureClient:
         paper (no builder fees). Invalid args raise ``UserInputError`` before any
         work; signing is **accepted-and-inert** (no key, placeholder signature).
         """
+        token_id = _common.resolve_asset_id(asset_id=asset_id, token_id=token_id)
         market_id, outcome = self._resolve_coordinates(token_id)
         return _trade.build_limit_order(
             token_id=token_id,
@@ -640,7 +757,8 @@ class SecureClient:
     def create_market_order(
         self,
         *,
-        token_id: str,
+        asset_id: str | None = None,
+        token_id: str | None = None,
         side: OrderSide,
         amount: Decimal | int | float | str | None = None,
         shares: Decimal | int | float | str | None = None,
@@ -663,6 +781,7 @@ class SecureClient:
         paper). ``builder_code`` is accepted for parity and inert on paper.
         Invalid args raise ``UserInputError``; signing is accepted-and-inert.
         """
+        token_id = _common.resolve_asset_id(asset_id=asset_id, token_id=token_id)
         market_id, outcome = self._resolve_coordinates(token_id)
         return _trade.build_market_order(
             token_id=token_id,
@@ -683,7 +802,8 @@ class SecureClient:
     def place_limit_order(
         self,
         *,
-        token_id: str,
+        asset_id: str | None = None,
+        token_id: str | None = None,
         price: Decimal | int | float | str,
         size: Decimal | int | float | str,
         side: OrderSide,
@@ -697,6 +817,7 @@ class SecureClient:
         :class:`~polysim_polymarket.models.OrderResponse`). The build-then-submit
         convenience: equivalent to ``post_order(create_limit_order(...))``.
         """
+        token_id = _common.resolve_asset_id(asset_id=asset_id, token_id=token_id)
         signed = self.create_limit_order(
             token_id=token_id,
             price=price,
@@ -711,7 +832,8 @@ class SecureClient:
     def place_market_order(
         self,
         *,
-        token_id: str,
+        asset_id: str | None = None,
+        token_id: str | None = None,
         side: OrderSide,
         amount: Decimal | int | float | str | None = None,
         shares: Decimal | int | float | str | None = None,
@@ -728,6 +850,7 @@ class SecureClient:
         convenience: equivalent to ``post_order(create_market_order(...))`` and
         carries the same worst-price-cap guarantee.
         """
+        token_id = _common.resolve_asset_id(asset_id=asset_id, token_id=token_id)
         signed = self.create_market_order(
             token_id=token_id,
             side=side,
@@ -812,6 +935,43 @@ class SecureClient:
                 not_canceled[oid] = str(exc)
         return _trade.build_cancel_orders_response(canceled, not_canceled)
 
+    def send_order_heartbeat(self, *, heartbeat_id: str = "") -> OrderHeartbeat:
+        """Send one order heartbeat and return the id for the next send.
+
+        Mirrors py-sdk 0.14.0's ``send_order_heartbeat``: ``POST
+        /v1/heartbeats`` with ``{"heartbeat_id": ...}`` (empty for the first
+        send) returns ``OrderHeartbeat(heartbeat_id=...)``. The first accepted
+        send arms PolySimulator's dead-man's switch for this API key: if no
+        accepted send arrives within the deadline (10 s by default, like
+        Polymarket), the server cancels the account's open orders. There is no
+        disarm call; stop sending and cancel explicitly on shutdown.
+
+        A stale id raises :class:`~polysim_polymarket.errors.OrderHeartbeatMismatchError`
+        whose ``heartbeat_id`` is the id the server expects. A ``429`` raises
+        ``RateLimitError`` (a ``PolyApiException``, ``retry_after`` set) at once,
+        like py-sdk: the SDK never sleeps on a rate limit or a spent minute
+        window here, since that wait could outlast the deadline. Needs a server with
+        the Polymarket heartbeat contract (the 2.0 API line). An API that still
+        serves the legacy ``interval_ms`` heartbeat rejects the send without
+        registering anything; that raises
+        :class:`~polysim_polymarket.errors.NotSupportedOnPaper` (no dead-man's
+        switch is armed).
+        """
+        body = _account.heartbeat_body(heartbeat_id)
+        try:
+            payload = self._client._transport.request(
+                "POST", _account.HEARTBEAT_PATH, json_body=body, wait_on_rate_limit=False
+            )
+        except PolyApiException as exc:
+            mismatch = _account.heartbeat_mismatch(exc)
+            if mismatch is not None:
+                raise mismatch from exc
+            legacy = _account.heartbeat_legacy_contract(exc)
+            if legacy is not None:
+                raise legacy from exc
+            raise
+        return _account.adapt_heartbeat(payload)
+
     def cancel_all(self) -> CancelOrdersResponse:
         """Cancel EVERY open order on the account (``POST /v1/cancel-all``).
 
@@ -825,28 +985,39 @@ class SecureClient:
         return _trade.adapt_cancel_response(raw)
 
     def cancel_market_orders(
-        self, *, market: str | None = None, token_id: str | None = None
+        self,
+        *,
+        market: str | None = None,
+        asset_id: str | None = None,
+        token_id: str | None = None,
     ) -> CancelOrdersResponse:
         """Cancel all open orders matching a market/token filter
         (``DELETE /v1/cancel-market-orders``).
 
         Mirrors py-sdk's ``SecureClient.cancel_market_orders``. Either ``market``
-        (a condition/market id) or ``token_id`` scopes the cancel; at least one is
-        required, else ``UserInputError`` with py-sdk's exact message
-        (``"At least one of market or token_id is required."``). Unlike py-sdk —
-        whose backend accepts an ``asset_id`` filter directly — PolySimulator's
-        ``DELETE /v1/cancel-market-orders`` route takes only ``market``, so a
-        ``token_id`` is first resolved to its market id (via the same
+        (a condition/market id) or ``asset_id`` (legacy spelling ``token_id``)
+        scopes the cancel; at least one is required, else ``UserInputError`` with
+        py-sdk 0.8.0's exact message
+        (``"At least one of market or asset_id is required."`` — the wording
+        changed from ``token_id`` in that release). Unlike py-sdk — whose backend
+        accepts an ``asset_id`` filter directly — PolySimulator's
+        ``DELETE /v1/cancel-market-orders`` route takes only ``market``, so an
+        asset id is first resolved to its market id (via the same
         token→coordinates reverse-resolution the order paths use) and the cancel
-        is scoped by that market. Returns the py-sdk-shaped
+        is scoped by that market. **Seam:** when BOTH ``market`` and an asset id
+        are supplied, py-sdk sends both filters and PolySimulator can only honour
+        ``market``, so the asset filter is ignored rather than narrowing further.
+        Returns the py-sdk-shaped
         :class:`~polysim_polymarket.models.CancelOrdersResponse`.
         """
-        if market:
-            market_id = market
-        elif token_id:
-            market_id, _ = self._resolve_coordinates(token_id)
+        resolved_asset = _common.resolve_optional_asset_id(asset_id=asset_id, token_id=token_id)
+        if market is None and resolved_asset is None:
+            raise UserInputError("At least one of market or asset_id is required.")
+        if market is not None:
+            market_id = _common.require_nonempty("market", market)
         else:
-            raise UserInputError("At least one of market or token_id is required.")
+            assert resolved_asset is not None  # narrowed by the guard above
+            market_id, _ = self._resolve_coordinates(resolved_asset)
         raw = self._client.cancel_market_orders(market_id)
         return _trade.adapt_cancel_response(raw)
 
@@ -937,17 +1108,27 @@ class SecureClient:
         amount: int,
         metadata: str | None = None,
     ) -> SyncTransactionHandle:
-        """Split collateral into market or combo positions — PAPER no-op.
+        """Split collateral into a complete set of market positions.
 
         Mirrors py-sdk's ``SecureClient.split_position``. Provide EXACTLY one of
         ``condition_id`` (market positions) or ``legs`` (combo positions), else
         ``UserInputError`` (py-sdk's ``"Provide exactly one of condition_id or
         legs"``); the combo branch also requires a positive ``amount``
-        (``"Split amount must be positive for combo positions"``). Paper mode
-        accepts the call (validating inputs) but does NOT settle on-chain or mutate
-        any paper state: it returns a paper handle whose ``wait()`` returns
-        instantly with a placeholder
-        :class:`~polysim_polymarket.models.TransactionOutcome`.
+        (``"Split amount must be positive for combo positions"``).
+
+        ``condition_id``: calls the paper ``POST /v1/split`` with ``amount``
+        converted from pUSD base units to USDC (``1_000_000`` = $1, all six
+        decimals kept), adding that many YES and NO shares and debiting the API
+        wallet's cash (to the cent: a sub-cent amount debits the next cent up).
+        ``amount=0`` is a local no-op, as on chain. The handle's ``transaction_id`` is the server's
+        operation id. A server without the endpoint (404 ``HTTP_404``, which
+        is the hosted API today) keeps the previous behaviour —
+        the call is accepted as a no-op — and one warning is logged per client.
+        Any other error (insufficient cash, closed market, ...) is raised.
+
+        ``legs``: combo positions are not simulated and raise
+        :class:`NotImplementedError` after py-sdk's own input guards. ``metadata``
+        is inert.
         """
         _onchain.require_exactly_one(
             "Provide exactly one of condition_id or legs",
@@ -958,7 +1139,20 @@ class SecureClient:
             _onchain.require_positive_amount(
                 amount, "Split amount must be positive for combo positions"
             )
-        return _onchain.paper_sync_handle()
+            raise NotSupportedOnPaper("split_position(legs=...)", _onchain.COMBO_NOT_SIMULATED)
+        assert condition_id is not None
+        if _onchain.is_zero_amount(amount):
+            return _onchain.paper_sync_handle()
+        try:
+            raw = self._client.split_position(condition_id, _onchain.usdc_amount(amount))
+        except PolyApiException as exc:
+            if not _onchain.is_route_missing(exc):
+                raise
+            _onchain.warn_paper_noop(
+                self._paper_noop_warned, _onchain.NOOP_SERVER_UNSUPPORTED, "split_position"
+            )
+            return _onchain.paper_sync_handle()
+        return _onchain.server_sync_handle(raw)
 
     def merge_positions(
         self,
@@ -968,25 +1162,82 @@ class SecureClient:
         amount: int | Literal["max"],
         metadata: str | None = None,
     ) -> SyncTransactionHandle:
-        """Merge market or combo positions back into collateral — PAPER no-op.
+        """Merge a complete set of market positions back into collateral.
 
         Mirrors py-sdk's ``SecureClient.merge_positions``. Provide EXACTLY one of
         ``condition_id`` (market positions) or ``legs`` (combo positions), else
         ``UserInputError`` (py-sdk's ``"Provide exactly one of condition_id or
-        legs"``). ``amount`` accepts ``"max"`` for parity. Paper mode accepts the
-        call (validating inputs) but does NOT settle on-chain or mutate any paper
-        state: it returns a paper handle whose ``wait()`` returns instantly with a
-        placeholder :class:`~polysim_polymarket.models.TransactionOutcome`. Unlike
-        real py-sdk — which resolves ``amount="max"`` from the on-chain ERC-1155
-        balances — paper mode does NOT balance-check the position (the paper
-        position ledger isn't wired into on-chain methods in this gate), so this
-        always succeeds on paper.
+        legs"``).
+
+        ``condition_id``: calls the paper ``POST /v1/merge``. ``amount`` is pUSD
+        base units of EACH outcome (converted to USDC, six decimals; cash is
+        credited to the cent below), ``0`` for a local no-op, or
+        ``"max"`` for the smaller of the two holdings, as on real py-sdk. Shares
+        reserved by open SELL orders are not mergeable; the server refuses a
+        merge the wallet cannot cover (raised). A server without the endpoint
+        (404 ``HTTP_404``) keeps the previous no-op behaviour with one warning
+        per client, exactly as :meth:`split_position`.
+
+        ``legs``: combo positions are not simulated and raise
+        :class:`NotImplementedError`. ``metadata`` is inert.
         """
         _onchain.require_exactly_one(
             "Provide exactly one of condition_id or legs",
             condition_id=condition_id,
             legs=legs,
         )
+        if legs is not None:
+            raise NotSupportedOnPaper("merge_positions(legs=...)", _onchain.COMBO_NOT_SIMULATED)
+        assert condition_id is not None
+        if _onchain.is_zero_amount(amount):
+            return _onchain.paper_sync_handle()
+        try:
+            raw = self._client.merge_positions(condition_id, _onchain.usdc_amount(amount))
+        except PolyApiException as exc:
+            if not _onchain.is_route_missing(exc):
+                raise
+            _onchain.warn_paper_noop(
+                self._paper_noop_warned, _onchain.NOOP_SERVER_UNSUPPORTED, "merge_positions"
+            )
+            return _onchain.paper_sync_handle()
+        return _onchain.server_sync_handle(raw)
+
+    def merge_multiple_positions(
+        self,
+        *,
+        positions: Sequence[Mapping[str, Any]],
+        metadata: str | None = None,
+    ) -> SyncTransactionHandle:
+        """Merge multiple market or combo positions back into collateral in one
+        batch — PAPER no-op.
+
+        Mirrors py-sdk's ``SecureClient.merge_multiple_positions`` (v0.1.0-b14),
+        a batched extension of ``merge_positions``. Each entry in ``positions``
+        is a mapping with EXACTLY ONE of ``position_id`` (combo positions),
+        ``condition_id``, or ``market_id`` (market positions) plus an optional
+        ``amount`` (defaults to ``"max"`` on real Polymarket). ``positions`` must
+        be non-empty, else ``UserInputError("positions must include at least
+        one merge request")`` (py-sdk's exact wording); each entry failing the
+        exactly-one-identifier guard raises ``UserInputError`` the same way
+        ``merge_positions`` does. Paper mode accepts the call (validating
+        inputs) but does NOT settle on-chain or mutate any paper state: it
+        returns a paper handle whose ``wait()`` returns instantly with a
+        placeholder :class:`~polysim_polymarket.models.TransactionOutcome`.
+        Unlike real py-sdk — which additionally decodes combo position ids,
+        rejects mixed market/combo batches, and rejects duplicate combo
+        conditions — paper mode does NOT perform those on-chain-derived checks
+        (the paper position ledger isn't wired into on-chain methods in this
+        gate), so a batch real Polymarket would reject may still succeed here.
+        """
+        if not positions:
+            raise UserInputError("positions must include at least one merge request")
+        for position in positions:
+            _onchain.require_exactly_one(
+                "Provide exactly one of position_id, condition_id, or market_id",
+                position_id=position.get("position_id"),
+                condition_id=position.get("condition_id"),
+                market_id=position.get("market_id"),
+            )
         return _onchain.paper_sync_handle()
 
     def redeem_positions(
@@ -1031,6 +1282,19 @@ class SecureClient:
         no-op.
         """
         return _onchain.paper_sync_deprecated_handle()
+
+    def get_trading_approvals_state(self, *, wallet: str | None = None) -> TradingApprovalsState:
+        """Get the account's current on-chain trading-approval state — PAPER stub.
+
+        Mirrors py-sdk's ``SecureClient.get_trading_approvals_state`` (v0.7.0,
+        "DEV-565") — unlike the public client's, ``wallet`` is optional here
+        since a real secure client already knows its own wallet. Paper trading
+        has no on-chain allowances to lack, so this is an HONEST always-approved
+        read (no network call, no validation of ``wallet``). Pairs with
+        ``setup_trading_approvals`` above: a bot ported to real Polymarket calls
+        this right after to confirm approvals landed.
+        """
+        return TradingApprovalsState(missing=MissingTradingApprovals(), is_fully_approved=True)
 
     def setup_gasless_wallet(self) -> SecureClient:
         """Return this client — PAPER no-op.
@@ -1099,12 +1363,14 @@ class SecureClient:
         """
         return self._empty_paginator()
 
-    def get_total_earnings_for_user_for_day(self, *, date: str) -> tuple[TotalUserEarning, ...]:
+    def get_total_earnings_for_user_for_day(
+        self, *, date: str, sponsored: bool | None = None
+    ) -> tuple[TotalUserEarning, ...]:
         """Total reward earnings for the user on a date — PAPER stub (empty tuple).
 
         Mirrors py-sdk's ``SecureClient.get_total_earnings_for_user_for_day``
         (returns ``tuple[TotalUserEarning, ...]``). Empty on paper (separate backend
-        roadmap). ``date`` is accepted for parity and inert.
+        roadmap). ``date`` / ``sponsored`` are accepted for parity and inert.
         """
         return ()
 
@@ -1145,7 +1411,7 @@ class SecureClient:
         """
         return _EmptyPaginator()
 
-    # ── builder attribution (NOT simulated — raises NotImplementedError) ──────
+    # ── builder attribution (NOT simulated — raises NotSupportedOnPaper) ─────
     # Builder attribution (the fee-sharing program where a "builder" earns a cut
     # of the trades routed through its code) has no analog on paper: there is no
     # builder fee taken, no builder revenue ledger, no builder leaderboard. So
@@ -1158,21 +1424,26 @@ class SecureClient:
     # — unchanged here.)
 
     def get_builder_volumes(
-        self, *, time_period: BuilderVolumeTimePeriod | None = None
-    ) -> tuple[BuilderVolumeEntry, ...]:
-        """Get builder volume leaderboard entries — NOT simulated on paper.
+        self,
+        *,
+        interval: BuilderVolumeInterval | None = None,
+        bucket_limit: int | None = None,
+    ) -> tuple[BuilderVolumePoint, ...]:
+        """Get builder volume buckets — NOT simulated on paper.
 
-        Mirrors py-sdk's ``SecureClient.get_builder_volumes`` signature, but raises
-        :class:`NotImplementedError` (``BUILDER_NOT_SIMULATED``): builder
+        Mirrors py-sdk 0.10.0+'s ``get_builder_volumes(*, interval, bucket_limit)``
+        (returning ``BuilderVolumePoint`` rows) and raises
+        :class:`~polysim_polymarket.errors.NotSupportedOnPaper`: builder
         attribution is not simulated in PolySimulator paper mode.
         """
-        raise NotImplementedError(_onchain.BUILDER_NOT_SIMULATED)
+        raise NotSupportedOnPaper("get_builder_volumes", _onchain.BUILDER_NOT_SIMULATED)
 
     def list_builder_trades(
         self,
         *,
         builder_code: str,
         market: str | None = None,
+        asset_id: str | None = None,
         token_id: str | None = None,
         id: str | None = None,
         after: str | None = None,
@@ -1184,7 +1455,8 @@ class SecureClient:
         :class:`NotImplementedError` (``BUILDER_NOT_SIMULATED``): builder
         attribution is not simulated in PolySimulator paper mode.
         """
-        raise NotImplementedError(_onchain.BUILDER_NOT_SIMULATED)
+        token_id = _common.resolve_optional_asset_id(asset_id=asset_id, token_id=token_id)
+        raise NotSupportedOnPaper("list_builder_trades", _onchain.BUILDER_NOT_SIMULATED)
 
     def get_builder_fee_rates(self, builder_code: str) -> BuilderFeeRates:
         """Get fee rates for a builder code — NOT simulated on paper.
@@ -1194,26 +1466,19 @@ class SecureClient:
         (``BUILDER_NOT_SIMULATED``): builder attribution is not simulated in
         PolySimulator paper mode.
         """
-        raise NotImplementedError(_onchain.BUILDER_NOT_SIMULATED)
+        raise NotSupportedOnPaper("get_builder_fee_rates", _onchain.BUILDER_NOT_SIMULATED)
 
     def list_builder_leaderboard(
         self,
         *,
-        time_period: LeaderboardTimePeriod | None = None,
-        page_size: int = 20,
-    ) -> Paginator[Any]:
-        """List builder leaderboard entries — NOT simulated on paper.
+        window: LeaderboardWindow | None = None,
+        page_size: int = 100,
+    ) -> Paginator[BuilderStanding]:
+        """List builder leaderboard standings — NOT simulated on paper.
 
-        Mirrors py-sdk's ``SecureClient.list_builder_leaderboard`` signature: its
-        ``time_period`` is annotated ``LeaderboardTimePeriod`` (py-sdk's own
-        separate alias for this read, distinct from the ``BuilderVolumeTimePeriod``
-        used by ``get_builder_volumes`` even though both are the same ``Literal``),
-        so the mirror uses ``LeaderboardTimePeriod`` here for annotation parity.
-        py-sdk returns a ``Paginator[LeaderboardEntry]``; the element type is a
-        leaderboard model that belongs to a later leaderboard gate, so the mirror
-        types it ``Paginator[Any]`` rather than inventing a name py-sdk's root
-        promotes for a different surface. The method itself raises
-        :class:`NotImplementedError` (``BUILDER_NOT_SIMULATED``): builder
+        Mirrors py-sdk 0.10.0+'s ``list_builder_leaderboard(*, window, page_size)``
+        (the Data API v2 shape, returning ``BuilderStanding`` rows) and raises
+        :class:`~polysim_polymarket.errors.NotSupportedOnPaper`: builder
         attribution is not simulated in PolySimulator paper mode.
         """
-        raise NotImplementedError(_onchain.BUILDER_NOT_SIMULATED)
+        raise NotSupportedOnPaper("list_builder_leaderboard", _onchain.BUILDER_NOT_SIMULATED)

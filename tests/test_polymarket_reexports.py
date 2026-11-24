@@ -87,7 +87,9 @@ def test_root_exports_are_subset_of_real_polymarket_root() -> None:
 
     # The deliberate error-tree divergence documented in __init__.py: the mirror
     # raises the shared py-clob-client error names, not py-sdk's PolymarketError.
-    deliberate_divergence = {"PolyException", "PolyApiException"}
+    # ``NotSupportedOnPaper`` (0.8.0) is PolySimulator-only: the error every
+    # method PolySimulator cannot serve raises.
+    deliberate_divergence = {"PolyException", "PolyApiException", "NotSupportedOnPaper"}
     promoted = set(polysim_polymarket.__all__) - deliberate_divergence
     real_root = set(dir(polymarket))
     missing = promoted - real_root

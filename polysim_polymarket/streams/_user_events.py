@@ -11,7 +11,7 @@ from typing import Annotated, Literal
 
 from pydantic import AliasChoices, BeforeValidator, Field
 
-from polysim_polymarket.models import _BaseModel
+from polysim_polymarket.models import _AssetIdCompat, _BaseModel
 from polysim_polymarket.streams._validators import (
     EpochSecondsOrMsTimestamp,
     EpochSecondsTimestamp,
@@ -52,11 +52,14 @@ def _normalize_trade_status(value: object) -> object:
 _TradeStatusValidator = Annotated[_TradeStatus, BeforeValidator(_normalize_trade_status)]
 
 
-class UserOrderPayload(_BaseModel):
+class UserOrderPayload(_AssetIdCompat, _BaseModel):
     id: str
     owner: str
     market: str
-    token_id: str = Field(validation_alias="asset_id")
+    condition_id: str = Field(validation_alias="market")
+    """The market's condition id. py-sdk 0.8.0 added this alongside the
+    now-deprecated ``market`` field, which carries the same value."""
+    asset_id: str = Field(validation_alias=AliasChoices("asset_id", "token_id"))
     side: _OrderSide
     original_size: _DecimalFromNumberOrString
     size_matched: _DecimalFromNumberOrString
@@ -73,24 +76,27 @@ class UserOrderPayload(_BaseModel):
     outcome: str | None = None
 
 
-class UserTradeMakerOrder(_BaseModel):
+class UserTradeMakerOrder(_AssetIdCompat, _BaseModel):
     order_id: str
     owner: str
     maker_address: str | None = None
     matched_amount: _DecimalFromNumberOrString
     price: _DecimalFromNumberOrString
     fee_rate_bps: _DecimalFromNumberOrString | None = None
-    token_id: str = Field(validation_alias="asset_id")
+    asset_id: str = Field(validation_alias=AliasChoices("asset_id", "token_id"))
     side: _OrderSide
     outcome: str | None = None
     outcome_index: int | None = None
 
 
-class UserTradePayload(_BaseModel):
+class UserTradePayload(_AssetIdCompat, _BaseModel):
     id: str
     taker_order_id: str
     market: str
-    token_id: str = Field(validation_alias="asset_id")
+    condition_id: str = Field(validation_alias="market")
+    """The market's condition id. py-sdk 0.8.0 added this alongside the
+    now-deprecated ``market`` field, which carries the same value."""
+    asset_id: str = Field(validation_alias=AliasChoices("asset_id", "token_id"))
     side: _OrderSide
     size: _DecimalFromNumberOrString
     price: _DecimalFromNumberOrString

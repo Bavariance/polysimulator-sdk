@@ -364,7 +364,8 @@ async def test_get_builder_volumes_not_implemented(secure):
 
     with pytest.raises(NotImplementedError) as exc:
         await secure.get_builder_volumes()
-    assert str(exc.value) == _onchain.BUILDER_NOT_SIMULATED
+    assert exc.value.reason == _onchain.BUILDER_NOT_SIMULATED
+    assert "not supported on PolySimulator paper trading" in str(exc.value)
 
 
 def test_list_builder_trades_not_implemented(secure):
@@ -372,7 +373,8 @@ def test_list_builder_trades_not_implemented(secure):
 
     with pytest.raises(NotImplementedError) as exc:
         secure.list_builder_trades(builder_code="bc1")
-    assert str(exc.value) == _onchain.BUILDER_NOT_SIMULATED
+    assert exc.value.reason == _onchain.BUILDER_NOT_SIMULATED
+    assert "not supported on PolySimulator paper trading" in str(exc.value)
 
 
 async def test_get_builder_fee_rates_not_implemented(secure):
@@ -380,7 +382,8 @@ async def test_get_builder_fee_rates_not_implemented(secure):
 
     with pytest.raises(NotImplementedError) as exc:
         await secure.get_builder_fee_rates("bc1")
-    assert str(exc.value) == _onchain.BUILDER_NOT_SIMULATED
+    assert exc.value.reason == _onchain.BUILDER_NOT_SIMULATED
+    assert "not supported on PolySimulator paper trading" in str(exc.value)
 
 
 def test_list_builder_leaderboard_not_implemented(secure):
@@ -388,7 +391,8 @@ def test_list_builder_leaderboard_not_implemented(secure):
 
     with pytest.raises(NotImplementedError) as exc:
         secure.list_builder_leaderboard()
-    assert str(exc.value) == _onchain.BUILDER_NOT_SIMULATED
+    assert exc.value.reason == _onchain.BUILDER_NOT_SIMULATED
+    assert "not supported on PolySimulator paper trading" in str(exc.value)
 
 
 # ── list reads: awaited paging over the data API ────────────────────────────

@@ -4,9 +4,9 @@
 [![Python versions](https://img.shields.io/pypi/pyversions/polysimulator.svg)](https://pypi.org/project/polysimulator/)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://www.apache.org/licenses/LICENSE-2.0)
 [![py-clob-client compat](https://img.shields.io/badge/py--clob--client-v1%20drop--in-blue.svg)](https://github.com/Polymarket/py-clob-client)
-[![py-sdk mirror](https://img.shields.io/badge/polymarket--client-0.1.0b13%20mirror-blueviolet.svg)](https://pypi.org/project/polymarket-client/)
+[![py-sdk mirror](https://img.shields.io/badge/polymarket--client-0.20.1%20mirror-blueviolet.svg)](https://pypi.org/project/polymarket-client/)
 
-> **Mirrors Polymarket's unified py-sdk** — `polysim_polymarket` is a paper-mode mirror of [`polymarket-client`](https://pypi.org/project/polymarket-client/) **`0.1.0b13`**: sync + async PublicClient/SecureClient, trading, and core streams. Swap the import prefix + host + auth and your py-sdk bot runs on paper. [Compat matrix ↓](#compat-matrix)
+> **Mirrors Polymarket's unified py-sdk** — `polysim_polymarket` is a paper-mode mirror of [`polymarket-client`](https://pypi.org/project/polymarket-client/) **`0.20.1`**: every method of the sync + async PublicClient/SecureClient (the ones paper trading cannot serve raise `NotSupportedOnPaper`), trading, and core streams. Swap the import prefix + host + auth and your py-sdk bot runs on paper. [Compat matrix ↓](#compat-matrix)
 
 The official Python client for the [PolySimulator](https://polysimulator.com)
 paper-trading API. **One package, three import surfaces:**
@@ -17,17 +17,34 @@ paper-trading API. **One package, three import surfaces:**
 | `polysim_clob_client` | You already have a bot written against Polymarket's [`py-clob-client`](https://github.com/Polymarket/py-clob-client). This is a **drop-in mirror** — port by changing the import path, the host, and the auth call. |
 | `polysim_polymarket` | You target Polymarket's newer unified **[py-sdk](https://pypi.org/project/polymarket-client/)** (`pip install polymarket-client`, import `polymarket`). A **paper-mode mirror** of its unified surface — sync **and** async `PublicClient` / `SecureClient` (reads, account/auth, trading) plus core realtime streams. Port by swapping the import prefix + host + auth. See [Polymarket py-sdk (v2) mirror](#polymarket-py-sdk-v2-mirror) — read the [sim→real seam contract](#the-simreal-seam-contract-what-paper-mode-does-and-doesnt-do) and [compat matrix](#compat-matrix) before you rely on a surface area. |
 
+### Which client should I use?
+
+Pick by the Polymarket client your bot already uses:
+
+| Your bot uses | Use against PolySimulator | What changes |
+|---|---|---|
+| Polymarket's unified SDK, [`polymarket-client`](https://pypi.org/project/polymarket-client/) (`import polymarket`, the client Polymarket's docs recommend) | **`polysim_polymarket`** from this package | The import prefix, the host and the auth. `polymarket-client` cannot be pointed at another host, so it needs this mirror. Tracks `polymarket-client` 0.20.1; see [`PARITY.md`](https://github.com/Bavariance/polysimulator-sdk/blob/main/PARITY.md). |
+| [`py-clob-client-v2`](https://pypi.org/project/py-clob-client-v2/) (`import py_clob_client_v2`) | **The real `py-clob-client-v2`**, unchanged | Only the host and the credentials: `host="https://api.polysimulator.com/v1"`, `ApiCreds(api_key="ps_live_...", api_secret=<any base64>, api_passphrase=<any>)`, any throwaway private key (signatures are not checked). Needs an API release with the v2-client fixes (`/version` returns `2`, `/clob-markets`, fill ids in `tradeIDs`); on an older API `create_order` fails with `unsupported order version`. |
+| Legacy [`py-clob-client`](https://github.com/Polymarket/py-clob-client) v1 (`import py_clob_client`, archived upstream) | **`polysim_clob_client`** from this package | The import path, the host and the auth call; see [Migrating from `py-clob-client`](#migrating-from-py-clob-client). |
+| Nothing yet | **`polysim_sdk`** | Native client with paper-only extras (wallets, settlements, backtests). |
+
 PolySimulator is paper trading, so there is **no on-chain anything**: no private
 key, no `chain_id`, no `funder`, no `signature_type`, no EIP-712 signing, no USDC
-allowance/approval transactions, no web3/Polygon RPC. The SDK depends only on
-`httpx` and `websockets`. Authentication is a single `ps_live_*` API key sent as
-the `X-API-Key` header.
+allowance/approval transactions, no web3/Polygon RPC. The runtime dependencies
+are `httpx`, `websockets`, `pydantic` and `typing_extensions`. Authentication is a single `ps_live_*` API key sent as
+the `X-API-Key` header ([get one](#get-an-api-key)).
 
 ---
 
 ## Install
 
 Targets Python 3.10+.
+
+> Upgrading from 0.6.0? Read the
+> [changelog](https://github.com/Bavariance/polysimulator-sdk/blob/main/CHANGELOG.md)
+> first: 0.7.0 no longer retries a timed-out write the server cannot dedupe
+> (it raises `OutcomeUnknownError` instead), and it paces requests from the
+> server's rate-limit headers.
 
 ```bash
 pip install polysimulator
@@ -45,12 +62,84 @@ pip install -e ".[dev]"     # editable install + pytest/ruff/mypy/build/twine
 ```
 
 Provide your key via the `POLYSIM_API_KEY` environment variable (recommended) or
-pass it to the constructor. To target staging instead of production:
+pass it to the constructor:
 
 ```bash
 export POLYSIM_API_KEY="ps_live_…"
-export POLYSIM_BASE_URL="https://staging-api.polysimulator.com"
 ```
+
+The SDK talks to production (`https://api.polysimulator.com`) by default; leave
+`POLYSIM_BASE_URL` unset. Keys belong to one deployment's database, so a
+production key is rejected with `401` anywhere else.
+
+---
+
+## Try public market data without a key
+
+Market data is public, so you can explore before creating a key. With no
+`POLYSIM_API_KEY` set, the client sends no `X-API-Key` header:
+
+```python
+from polysim_sdk import PolySimClient
+
+with PolySimClient() as client:                       # no key needed for these
+    markets = client.list_markets(limit=20, active_only=True)
+    btc_5m = client.list_updown(asset="BTC", interval="5M", live=True)
+    print(client.get_spot("BTC")["price"])            # live BTC spot
+    print([t["tier"] for t in client.tiers()])        # the rate-limit tiers
+
+    # Order books are public by outcome-token id. token_ids is a JSON-encoded
+    # string, like outcomes. Read the round that is running right now: a
+    # round that just ended stays listed for a moment, but its book is gone.
+    import json
+    from datetime import datetime, timezone
+    def ts(s): return datetime.fromisoformat(s.replace("Z", "+00:00"))
+    now = datetime.now(timezone.utc)
+    current = next(r for r in btc_5m if ts(r["start_date"]) <= now < ts(r["end_date"]))
+    up_token = json.loads(current["markets"][0]["token_ids"])[0]
+    book = client.get_book_by_token(up_token)       # levels in Polymarket's order: best last
+    best_bid = max((float(l["price"]) for l in book["bids"]), default=None)
+    best_ask = min((float(l["price"]) for l in book["asks"]), default=None)
+    print("Up:", best_bid, "/", best_ask)            # one side can be empty near the close
+```
+
+Books and markets looked up by **condition id** (`get_book(cid)`,
+`get_market(cid)`) still need a key today. Without one, read the book by token
+id as above.
+
+Account, order and key calls (`me()`, `balance()`, `place_order()`, the
+WebSocket streams, ...) need a key. Without one they raise
+`ApiKeyRequiredError` (an `ApiError` with `status_code == 401`):
+
+```
+HTTP 401: This call needs an API key. Create one at https://polysimulator.com/console and set POLYSIM_API_KEY. [code=MISSING_AUTH]
+```
+
+`ClobClient()` and the `polysim_polymarket` `PublicClient()` construct without
+a key the same way.
+
+---
+
+## Get an API key
+
+1. Sign in at [polysimulator.com](https://polysimulator.com).
+2. Open the developer console at [polysimulator.com/console](https://polysimulator.com/console) and
+   create a key. The raw `ps_live_…` value is shown **once**; copy it then.
+3. `export POLYSIM_API_KEY="ps_live_…"`.
+
+No browser (headless / CI)? Mint your **first** key with the access token of a
+programmatic Supabase sign-in, then use the key it returns for everything else:
+
+```python
+from polysim_sdk import PolySimClient
+
+created = PolySimClient.bootstrap(jwt="<supabase access token>", name="my bot")
+print(created["raw_key"])  # shown once
+```
+
+`bootstrap` only works while the account has no keys; after that, call
+`create_key(name=...)` from a client that already holds one. Leave `tier` unset
+in both and the key is minted at the tier your plan entitles you to.
 
 ---
 
@@ -63,7 +152,7 @@ with PolySimClient() as client:        # POLYSIM_API_KEY from env
     me = client.me()
     print(me["balance"])               # your trading balance (a JSON string)
 
-    market = client.list_markets(limit=1, hot_only=True)[0]
+    market = client.list_markets(limit=20, hot_only=True, active_only=True)[0]
     cid = market["condition_id"]
 
     book = client.get_book(cid)                  # by condition id (+ outcome=/depth=)
@@ -77,10 +166,10 @@ with PolySimClient() as client:        # POLYSIM_API_KEY from env
     fill = client.place_order(
         market_id=cid,
         side="BUY",
-        outcome="YES",
+        outcome="Yes",             # match the market's own `outcomes` label
         quantity=10,
         order_type="market",
-        price="0.99",              # worst-acceptable fill (YES < $1 → "any fill")
+        price="0.99",              # worst-acceptable fill (Yes < $1 → "any fill")
     )
     print(f"filled {fill['status']} @ {fill.get('price')}")
 ```
@@ -98,6 +187,12 @@ async def main():
 
 asyncio.run(main())
 ```
+
+`me()` also reports the `tier` and `permissions` of the key you authenticated
+with (e.g. `["read", "trade"]`), and `tiers()` returns the live rate-limit
+ladder. `entitlements()` does not work with an API key: the endpoint behind it
+accepts only a signed-in web session, so the method raises `PolySimError` saying
+so rather than returning a `401`.
 
 ---
 
@@ -245,22 +340,20 @@ return shapes match v1, so a v1 bot ports by changing three things (import path,
 host, auth) and deleting the on-chain prelude — see
 [Migrating from `py-clob-client`](#migrating-from-py-clob-client) below.
 
-Polymarket's newer [`py-clob-client-v2`](https://github.com/Polymarket/py-clob-client-v2)
+Polymarket's [`py-clob-client-v2`](https://github.com/Polymarket/py-clob-client-v2)
 is a **separate PyPI package** (`pip install py-clob-client-v2`, import
-`py_clob_client_v2`; current `1.0.1`) and a hard breaking release — it renames the
-package, changes the constructor and the order-signing payload, and moves to pUSD
-collateral. A bot written against v2 will **not** run against this mirror
-unchanged (the `py_clob_client_v2` import and the v2 `create_or_derive_api_key()`
-bootstrap don't exist here). If you're on v2, either pin `py-clob-client<2` for
-the drop-in path, or use the native
-[`polysim_sdk`](#quickstart--native-polysim_sdk) client, which is
-paper-mode-native and not tied to any `py-clob-client` generation.
+`py_clob_client_v2`). PolySimulator serves its CLOB routes under `/v1`, so the
+**real v2 client** runs against the paper API with a host and credentials change
+(see [Which client should I use?](#which-client-should-i-use)); there is no
+`polysim_*` wrapper for it. That needs an API release with the v2-client fixes
+(`/version` returns `2`; on an older API `create_order` fails with
+`unsupported order version`).
 
 | Polymarket client | Compatibility |
 |---|---|
 | `py-clob-client` v1 (`< 2.0`; latest `0.34.6`) | ✅ Drop-in via `polysim_clob_client` |
-| `py-clob-client-v2` (`1.0.x`) | ❌ Not supported — use `polysim_sdk`, or pin `py-clob-client<2` |
-| unified **py-sdk** (`polymarket-client`, import `polymarket`; `0.1.0b13`) | 🔶 **Paper-mode mirror** via `polysim_polymarket` — sync + async `PublicClient` / `SecureClient` (reads, account/auth, trading) + core streams; on-chain are paper no-ops and Gamma/Data reads are deferred. See [below](#polymarket-py-sdk-v2-mirror) and the [compat matrix](#compat-matrix) |
+| `py-clob-client-v2` (`1.2.x`) | ✅ The real client, `host="https://api.polysimulator.com/v1"` (needs the API release with the v2-client fixes) |
+| unified **py-sdk** (`polymarket-client`, import `polymarket`; `0.20.1`) | 🔶 **Paper-mode mirror** via `polysim_polymarket` — every method of the sync + async `PublicClient` / `SecureClient` (reads, account/auth, trading) + core streams; split/merge can update paper wallets, other on-chain methods are paper no-ops, and the Gamma/Data reads PolySimulator cannot serve raise `NotSupportedOnPaper`. See [below](#polymarket-py-sdk-v2-mirror) and the [compat matrix](#compat-matrix) |
 
 The v2-only concepts — EIP-712 v2 signing, pUSD collateral, protocol-side fees,
 builder codes — have no analog in paper trading, so there is nothing to port:
@@ -281,11 +374,13 @@ v1).
 
 It mirrors the unified client family in paper mode: **sync and async**
 `PublicClient` and `SecureClient`, the authenticated **trading** write surface,
-the **account/auth/order** reads, the **on-chain** methods (as paper no-ops), the
+the **account/auth/order** reads, paper split/merge and the remaining
+**on-chain** methods (as paper no-ops), the
 **rewards/builder/RFQ** stubs, and the **core realtime streams** (`market` /
-`user` / `crypto_prices`). What it does *not* mirror are the **Gamma/Data reads**
-(events, series, tags, comments, sports, portfolio/positions, leaderboards) and
-the **rewards-engine** reads — those are documented-deferred. The exact
+`user` / `crypto_prices`). Every other `polymarket-client` method — the
+**Gamma/Data reads** (events, series, tags, comments, sports, portfolio/positions,
+leaderboards), perps, session keys and the like — exists with py-sdk's signature
+and raises `NotSupportedOnPaper`. The exact
 support level for every surface area is in the [compat matrix](#compat-matrix)
 below; the precise places paper diverges from real are in the
 [sim→real seam contract](#the-simreal-seam-contract-what-paper-mode-does-and-doesnt-do).
@@ -304,13 +399,14 @@ The port is the same mechanical swap as v1 — change the import **prefix**, the
 
   # unchanged from here on — same method names, same keyword-only call shapes,
   # same model field names/types. A read:
-  book = client.get_order_book(token_id="711811…")
+  # ``asset_id`` is py-sdk 0.8.0's canonical spelling; ``token_id`` still works.
+  book = client.get_order_book(asset_id="711811…")
   # py-sdk OrderBook ordering: bids ascending (best = bids[-1]), asks
   # descending (best = asks[-1]).
-  print(book.bids[-1].price, book.asks[-1].price, book.token_id)
+  print(book.bids[-1].price, book.asks[-1].price, book.asset_id)
 
   # …and a trade — flat keyword args, py-sdk's SignedOrder / OrderResponse:
-  signed = client.create_market_order(token_id="711811…", side="BUY", amount=10)
+  signed = client.create_market_order(asset_id="711811…", side="BUY", amount=10)
   resp = client.post_order(signed)               # paper-accepted, not on-chain-settled
   print(resp.order_id, resp.status)
 ```
@@ -364,7 +460,7 @@ they're getting before they rely on a surface area:
   balance (the `balance` from `me()` on the native client), not an on-chain USDC
   balance. `get_balance_allowance(asset_type="COLLATERAL")` reports the paper
   account's cash collateral; `get_balance_allowance(asset_type="CONDITIONAL",
-  token_id=…)` reports the **conditional-token** balance — the open position's
+  asset_id=…)` reports the **conditional-token** balance — the open position's
   share count for that token, in base units (matching real py-sdk, where a
   CONDITIONAL read returns the held conditional token, not collateral; a flat
   position is `0`). There is no real USDC, no allowance/approval transaction, no
@@ -394,30 +490,38 @@ they're getting before they rely on a surface area:
   `token_id` / `condition_id` / slug that exists on Polymarket but not in
   PolySimulator's universe will not resolve here. Do not assume `list_markets` /
   `get_market` returns the same set, count, or ordering as real Polymarket.
-- **On-chain methods are instant PAPER no-ops.** `approve_erc20` /
-  `approve_erc1155_for_all` / `transfer_erc20` / `split_position` /
-  `merge_positions` / `redeem_positions` / `setup_trading_approvals` /
-  `setup_gasless_wallet` carry py-sdk's exact signatures, but paper mode accepts
-  the call (replicating py-sdk's pre-chain input guards so a bot hits the SAME
-  `UserInputError`) and **settles nothing**: no chain write, no ledger mutation,
-  no balance change. Each returns a paper transaction handle whose `.wait()`
-  returns **instantly** with a valid-format placeholder hash
-  (`0x` + 64 hex, `transaction_id=None`). Unlike real py-sdk,
-  `redeem_positions` / `merge_positions` do **not** balance-check the position on
-  paper. (Address checks are a 40-hex FORMAT check, not an EIP-55 checksum, and
-  the returned address is not checksum-normalized — moot on paper, where it's
-  never used on a chain.)
+- **Split/merge use the paper API when the server offers it (since 0.7.0).**
+  Sync and async `split_position(condition_id=..., amount=...)` and
+  `merge_positions(condition_id=..., amount=...)` call `POST /v1/split` and
+  `POST /v1/merge` when the server supports them. **The hosted API does not
+  offer these endpoints yet**, so today both calls are accepted as no-ops that
+  move no cash or shares, and the client logs one warning saying so. Once the
+  endpoints are enabled, the same calls change the paper wallet: split debits API-wallet cash
+  and adds a full set of YES/NO shares; merge removes the shares and credits
+  cash. Amounts use six-decimal base units (`1_000_000` = $1); cash moves to
+  cents, rounding a split debit up and a merge credit down. A successful
+  handle's `transaction_id` is the server operation ID; `wait()` returns
+  immediately. `amount=0` stays a local no-op, and `amount="max"` merges the
+  smaller holding. Missing endpoints (`404 HTTP_404`, or a bare 404) fall back
+  to a no-op with one warning per client; domain errors such as insufficient
+  funds, `MARKET_NOT_FOUND` or `WALLET_NOT_FOUND` propagate. `legs=` combo
+  operations raise `NotImplementedError` after the existing input guards.
+- **Other on-chain methods are instant PAPER no-ops.** `approve_erc20` /
+  `approve_erc1155_for_all` / `transfer_erc20` / `redeem_positions` /
+  `setup_trading_approvals` / `setup_gasless_wallet` accept their paper input
+  guards, move no cash or positions, and return placeholder transaction
+  handles. Address checks validate the 40-hex format, not an EIP-55 checksum.
+
 - **Rewards / builder / RFQ are honest stubs.** The rewards/scoring reads return
   honest **empties** (`get_order_scoring` → `False`, the `list_*` rewards reads →
   empty paginators, `get_reward_percentages` → `{}`, …) — the paper rewards engine
   is a separate roadmap item, so a reward-accounting loop runs and truthfully finds
   nothing. The builder-attribution reads (`get_builder_volumes` /
   `list_builder_trades` / `get_builder_fee_rates` / `list_builder_leaderboard`)
-  mirror py-sdk's signatures but **raise `NotImplementedError`** — there is no
-  builder economy on paper. RFQ has no synchronous `SecureClient` method on py-sdk
-  (so the mirror invents none), the RFQ **types** re-export for type-hint parity,
-  and any RFQ *action* (incl. the async `open_rfq_session`) **raises
-  `NotImplementedError`** — RFQ quoting is not simulated.
+  keep py-sdk 0.10's signatures but **raise `NotSupportedOnPaper`** — there is no
+  builder economy on paper. The RFQ **types** re-export for type-hint parity, and
+  every RFQ *action* (`fetch_rfq_status`, the async `open_rfq_session`, the combo
+  quote calls) **raises `NotSupportedOnPaper`** — RFQ quoting is not simulated.
 - **Streams are core-topics-only, with documented seams.** `subscribe()` is
   **async-only** (sync clients have no `subscribe`, matching py-sdk) and covers
   py-sdk's **CORE** topics: `market` (`MarketSpec`), `crypto_prices`
@@ -445,32 +549,57 @@ mirrored surface and respected the seams above.
 
 ### Compat matrix
 
-> Pinned to **`polymarket-client==0.1.0b13`** — parity is re-locked against this exact pin by the full-surface parity gate; when the pin bumps, this matrix + the badge bump with it.
+> Pinned to **`polymarket-client==0.20.1`** — `tests/test_polymarket_full_surface_parity.py` checks every public method of the four clients against the installed pin, and [`PARITY.md`](https://github.com/Bavariance/polysimulator-sdk/blob/main/PARITY.md) is the generated per-method table (`scripts/gen_polymarket_parity.py`).
 
 Support level for every py-sdk surface area, cross-checked against what's
 actually implemented in `polysim_polymarket`:
 
 | Surface area | Support | Notes |
 |---|---|---|
-| **Public reads** (CLOB market data) | ✅ **Full parity** | `get_order_book(s)` / `get_midpoint(s)` / `get_price(s)` / `get_spread(s)` / `get_last_trade_price(s)` / `get_price_history` / `estimate_market_price` / `get_market` / `list_markets` — sync + async, identical call shapes & model fields (subset/sentinel gaps documented; see [Fidelity gaps](#fidelity-gaps-within-the-implemented-surface) for the `Market` subset + the ignored `list_markets` filters). |
+| **CLOB asset ids** (`token_id` → `asset_id`, v0.8.0) | ✅ **Full parity** | py-sdk 0.8.0 renamed the CLOB "token" concept to "asset" so one id can name either a CTF outcome-token id or a protocol-v2 position id. The mirror tracks it exactly: **every** client method takes `asset_id=` / `asset_ids=` with the legacy `token_id=` / `token_ids=` retained as a mutually-exclusive alias; every renamed read model exposes `asset_id` **and** a deprecated `token_id` computed field (so it survives `model_dump()`); `PriceRequest` is upstream's tuple-compatible dataclass; `MarketSpec` takes `asset_ids=` with `token_ids=` deprecated; `LastTradePriceForAsset` aliases `LastTradePriceForToken`. Resolver error strings match upstream verbatim. **Nothing was removed — no existing call breaks.** Paper caveat: accepting a v2 position id is a naming widening only; paper mode has no v2 combo positions, so such an id simply does not resolve against PolySimulator's market universe (the same "unknown id" seam as any Polymarket token id we do not carry). |
+| **Protocol-v2 routing** (v0.8.0/0.9.0) | 🟡 **Paper seam (inert)** | 0.9.0 routes v2 position ids to a different exchange address / position manager and threads a `protocol_version` through EIP-712 order signing (`UnsignedOrder.protocol_version`, defaulted `"2"`). All of that is **on-chain routing**, which is a paper no-op here — the mirror signs nothing and settles in the paper matching engine. Nothing for a paper bot to configure; the swap to real Polymarket picks it up automatically. |
+| **Public reads** (CLOB market data) | ✅ **Full parity** | `get_order_book(s)` / `get_midpoint(s)` / `get_price(s)` / `get_spread(s)` / `get_last_trade_price(s)` / `list_price_history` (0.10+; `get_price_history` is a deprecated alias until 0.9.0) / `estimate_market_price` / `get_market` / `list_markets` — sync + async, identical call shapes & model fields (subset/sentinel gaps documented; see [Fidelity gaps](#fidelity-gaps-within-the-implemented-surface) for the `Market` subset + the ignored `list_markets` filters). |
 | **Secure reads** (CLOB market data) | ✅ **Full parity** | The secure client shares the public reads, identical signatures. |
-| **Account / auth** | 🟡 **Paper seam** | `fetch_api_keys` / `delete_api_key` / `get_balance_allowance` / `is_gasless_ready` / `get_closed_only_mode` / `get_notifications` / `get_order` / `list_open_orders` / `list_account_trades` implemented over paper auth (single `ps_live_*` key). Note: `is_gasless_ready` / `get_closed_only_mode` / `get_notifications` are **constant honest stubs** (return `True` / `False` / `()` with **no network call**), distinct from `get_balance_allowance` / `get_order` / `list_open_orders` / `list_account_trades`, which are genuinely backed by the paper API. py-sdk's wallet-auth `end_authentication` and the `drop_notifications` write are **deferred**. |
-| **Trading** (orders) | 🟡 **Paper seam** | Full write surface (`create_*` / `place_*` / `post_order(s)` / `cancel_*`) with py-sdk's flat kwargs + `SignedOrder` / `OrderResponse` / `CancelOrdersResponse`. **Signing inert, settled in paper engine, not on-chain.** |
-| **On-chain** (ERC-20/1155, split/merge/redeem, approvals) | 🟡 **Paper seam (no-op)** | All methods implemented with exact signatures; each is an **instant no-op** returning a placeholder tx handle — no chain write, no balance/ledger mutation, no balance-check. |
+| **Account / auth** | 🟡 **Paper seam** | `fetch_api_keys` / `delete_api_key` / `get_balance_allowance` / `is_gasless_ready` / `get_closed_only_mode` / `get_notifications` / `get_order` / `list_open_orders` / `list_account_trades` implemented over paper auth (single `ps_live_*` key). Note: `is_gasless_ready` / `get_closed_only_mode` / `get_notifications` are **constant honest stubs** (return `True` / `False` / `()` with **no network call**), distinct from `get_balance_allowance` / `get_order` / `list_open_orders` / `list_account_trades`, which are genuinely backed by the paper API. py-sdk's wallet-auth `end_authentication` and the `drop_notifications` write raise `NotSupportedOnPaper`. Since 0.20, `list_open_orders(asset_id=...)` needs `market=` (py-sdk's rule). |
+| **Trading** (orders) | 🟡 **Paper seam** | Full write surface (`create_*` / `place_*` / `post_order(s)` / `cancel_*`) with py-sdk's flat kwargs + `SignedOrder` / `OrderResponse` / `CancelOrdersResponse`. **Signing inert, settled in paper engine, not on-chain.** `send_order_heartbeat` (0.14) uses `POST /v1/heartbeats` and needs an API with Polymarket's `heartbeat_id` contract (an API on the legacy `interval_ms` heartbeat raises `NotSupportedOnPaper`); the wallet-wide `list_wallet_open_orders` / `cancel_wallet_orders` / `cancel_all_wallet_orders` (0.18, Deposit Wallet only) raise `NotSupportedOnPaper`. |
+| **On-chain** (ERC-20/1155, split/merge/redeem, approvals) | 🟡 **Paper seam** | Since 0.7.0, market split/merge call the paper API when the server offers it and then change cash/positions, with server errors propagated. The hosted API does not offer it yet, so today they are no-ops with one logged warning; zero amounts are always no-ops. Combo positions raise `NotImplementedError`. Other methods remain instant no-ops with placeholder handles. |
 | **Rewards / scoring** | ⚪ **Stub (honest empties)** | `get_order(s)_scoring` / `list_*` rewards / `get_total_earnings_*` / `get_reward_percentages` implemented but return honest empties — no paper rewards engine yet. |
-| **Builder attribution** | ⚪ **Stub (NotImplementedError)** | `get_builder_volumes` / `list_builder_trades` / `get_builder_fee_rates` / `list_builder_leaderboard` mirror signatures, raise `NotImplementedError` — no builder economy on paper. |
-| **RFQ** | ⚪ **Stub (types + NotImplementedError)** | RFQ **types** re-export for type-hint parity; py-sdk has no sync `SecureClient` RFQ method (mirror invents none); the async `open_rfq_session` and any RFQ action raise `NotImplementedError`. |
+| **Builder attribution** | ❌ **Not supported** | `get_builder_volumes(interval=, bucket_limit=)` / `list_builder_trades` / `get_builder_fee_rates` / `list_builder_leaderboard(window=, page_size=)` keep the 0.10+ signatures and raise `NotSupportedOnPaper`; builder API key CRUD likewise. No builder economy on paper. |
+| **RFQ** | ⚪ **Stub (types + NotImplementedError)** | RFQ **types** re-export for type-hint parity, including the v0.6.0 Combo RFQ additions (`ComboQuote`, `RfqStatus`, `RfqErrorDetail`, …). py-sdk's sync `SecureClient` has exactly one RFQ-named method, `fetch_rfq_status` (v0.6.0); the mirror invents none. The async `open_rfq_session` and every Combo RFQ action (`request_combo_quote` / `accept_combo_quote` / `fetch_rfq_status` / `wait_for_combo_fill`) raise `NotSupportedOnPaper` (a `NotImplementedError`) — no live maker/matching session simulated. |
 | **Market stream** | 🟡 **Paper seam** | `subscribe(MarketSpec)` → `price_change` / `last_trade_price` over `/v1/ws/prices`. **TOB, not L2** (no `book` event); `condition_id:LABEL` token keying; lifecycle events defined-but-never-emitted. |
 | **User stream** | 🟡 **Paper seam** | `subscribe(UserSpec)` (secure only) → order/trade fills over the authenticated executions channel; `UserSpec.markets` is a client-side filter; lean frames with honest derivations. |
 | **Crypto stream** | 🟡 **Paper seam** | `subscribe(CryptoPricesSpec)` → Binance / Chainlink ticks, routed by exact source label, over the spot SSE feed. |
-| **Sports / comments / equity streams** | 🔴 **Deferred** | `SportsSpec` / `CommentsSpec` / `EquityPricesSpec` (+ the `RtdsSpec` base alias) and their events are **not shipped**; pass a single CORE spec per `subscribe()`. |
-| **Gamma / Data reads** (events, series, tags, comments, sports, portfolio, positions, leaderboards, combo, search, accounting export) | 🔴 **Deferred** | Not implemented on `PublicClient` / `SecureClient` (calling one raises `AttributeError`). Real py-sdk is a superset, so the swap to real Polymarket only *adds* them. |
+| **Sports / comments / equity / Chainlink-TWAP / Perps streams** | 🔴 **Deferred** | `SportsSpec` / `CommentsSpec` / `EquityPricesSpec` (+ the `RtdsSpec` base alias), `CryptoPricesChainlinkTwapSpec` (v0.7.1 — a 30s/60s-averaging-window variant of the already-implemented `CryptoPricesSpec`; no paper Chainlink TWAP source to stream from), the whole Perps stream-spec family (`PerpsSpec` + 6 topic specs, v0.2.0) and the 0.11+ PolyBolt specs (`CryptoPriceSpec` / `CryptoTwapPriceSpec` / `EquityPriceSpec` / `EquityTwapPriceSpec`) are **not shipped**; pass a single CORE spec per `subscribe()`. |
+| **Not supported on paper** (Gamma events/series/tags/comments/sports, Data API wallet reads and analytics, perps, session keys, Deposit Wallet orders, collateral return, relayer transactions, combo markets) | ❌ **NotSupportedOnPaper** | Present with py-sdk's exact names and parameters (so imports and calls bind), and raise `polysim_polymarket.NotSupportedOnPaper` naming the method. The full list is [below](#methods-that-raise-notsupportedonpaper). Since 0.8.0 this replaces the old "absent, `AttributeError`" deferral. |
 
 Legend — **✅ Full parity**: same behaviour & shape as py-sdk (documented
 narrowness aside). **🟡 Paper seam**: implemented with paper-mode semantics
 (see the seam contract). **⚪ Stub**: importable & callable, returns an honest
-empty or raises `NotImplementedError` — no fabricated data. **🔴 Deferred**: not
-implemented yet; absent from the surface.
+empty or raises `NotSupportedOnPaper` — no fabricated data. **❌ Not supported**:
+present with py-sdk's signature, raises `NotSupportedOnPaper`.
+
+### Methods that raise `NotSupportedOnPaper`
+
+`polysim_polymarket.NotSupportedOnPaper` subclasses both the shared
+`PolyException` base and `NotImplementedError`; its `method` attribute names the
+call. Generated from `polymarket-client` by `scripts/gen_polymarket_parity.py`:
+
+<!-- BEGIN GENERATED: polymarket-not-supported (scripts/gen_polymarket_parity.py) -->
+
+- **Gamma events, series, tags, comments, clarifications, sports, profiles** (Polymarket's Gamma events, series, tags, comments, clarifications, sports and profiles are not mirrored; markets are (get_market / list_markets)): `get_comment_thread`, `get_event`, `get_event_tags`, `get_market_tags`, `get_public_profile`, `get_related_tag_resources`, `get_related_tags`, `get_series`, `get_sports`, `get_sports_market_types`, `get_tag`, `list_comments`, `list_comments_by_user_address`, `list_events`, `list_market_clarifications`, `list_series`, `list_tags`, `list_teams`, `search`
+- **Data API reads by wallet address** (Polymarket's public Data API reads keyed by a Polygon wallet have no paper equivalent; for your own paper account use list_account_trades, list_open_orders and get_balance_allowance): `get_portfolio_value`, `get_trader_leaderboard_standing`, `get_user_pnl`, `get_user_stats`, `get_user_volume`, `list_activity`, `list_positions`, `list_trader_leaderboard`, `list_trades`
+- **Venue-wide Data API analytics** (venue-wide Data API analytics (holders, open interest, live volume, resolutions, token references, winners) are not mirrored): `get_event_live_volume`, `get_open_interests`, `get_resolutions`, `get_token_references`, `list_biggest_winners`, `list_market_holders`
+- **Rebates and reward-market catalogue** (maker rebates and the reward-market catalogue are not simulated): `get_current_rebates`, `list_reward_markets`
+- **Builder attribution and builder API keys** (builder attribution is not simulated): `create_builder_api_key`, `fetch_builder_api_keys`, `get_builder_volumes`, `list_builder_leaderboard`, `list_builder_trades`, `revoke_builder_api_key`
+- **RFQ and combo markets** (RFQ quoting and combo markets are not simulated): `accept_combo_quote`, `fetch_rfq_status`, `list_combo_activity`, `list_combo_markets`, `list_combo_positions`, `open_rfq_session`, `request_combo_quote`, `wait_for_combo_fill`
+- **Deposit Wallet wide orders** (Deposit Wallet session signers are not simulated; use list_open_orders, cancel_orders and cancel_all for the paper account): `cancel_all_wallet_orders`, `cancel_wallet_orders`, `list_wallet_open_orders`
+- **Session keys** (session keys need an on-chain wallet; paper auth is one ps_live_ API key): `authorize_session_key`, `fetch_session_keys`, `revoke_session_key`
+- **Relayer, collateral return, on-chain settlement** (relayer transactions, collateral returns and on-chain settlement are not simulated (fills settle on the paper ledger)): `end_authentication`, `execute_collateral_return_plan`, `execute_transaction`, `plan_collateral_return`, `wait_for_order_fill_settlement`
+- **Notifications write** (PolySimulator has no notification feed to clear): `drop_notifications`
+- **Perps** (Polymarket Perps (perpetual futures) are not simulated): `deposit_to_perps`, `fetch_perps_book`, `fetch_perps_builder_status`, `fetch_perps_fees`, `fetch_perps_instruments`, `fetch_perps_position_snapshots`, `fetch_perps_registration`, `fetch_perps_ticker`, `fetch_perps_tickers`, `list_perps_candles`, `list_perps_funding_history`, `list_perps_trades`, `open_perps_session`, `revoke_perps_credentials`, `withdraw_from_perps`
+- **Hand-written** (same error): `get_builder_fee_rates`, `get_builder_volumes`, `list_builder_leaderboard`, `list_builder_trades`; `split_position` / `merge_positions` with `legs=`; `list_price_history` with `as_of=`; `list_markets` with `onchain_event_ids` / `request_ids` / `resolution_status` / `version`.
+
+<!-- END GENERATED: polymarket-not-supported -->
 
 ### Implemented surface — method reference
 
@@ -484,7 +613,7 @@ backed by the same proven read path as the v1 mirror):
 | `get_price(*, token_id, side)` / `get_prices(*, requests)` | `Decimal` / `dict[str, dict[side, Decimal]]` |
 | `get_spread(*, token_id)` / `get_spreads(*, token_ids)` | `Decimal` / `dict[str, Decimal]` |
 | `get_last_trade_price(*, token_id)` / `get_last_trade_prices(*, token_ids)` | `LastTradePrice` / `tuple[LastTradePriceForToken, …]` |
-| `get_price_history(*, token_id, …)` | `tuple[PriceHistoryPoint, …]` (a bare tuple, like py-sdk) |
+| `list_price_history(*, asset_id, interval=… \| start=…, end=…, bucket_seconds=…, page_size=…)` | `Paginator[PriceHistoryPoint]` (`timestamp` / `price` / `resolution_seconds`); `get_price_history` is a deprecated alias returning a bare tuple until 0.9.0 |
 | `estimate_market_price(*, token_id, side, …)` | `Decimal` (marginal/limit price — the worst book level touched to fill, like py-sdk; `FOK` underfill raises `InsufficientLiquidityError`, `FAK` falls back to the deepest level) |
 | `get_market(*, id=…/slug=…)` | `Market` (with a nested `.state`) |
 | `list_markets(*, …)` | `Paginator[Market]` — drive with `.first_page()` / `.iter_items()` |
@@ -498,9 +627,12 @@ for paper semantics):
 |---|---|
 | Account / auth | `fetch_api_keys` / `delete_api_key` / `get_balance_allowance` / `is_gasless_ready` / `get_closed_only_mode` / `get_notifications` / `get_order` / `list_open_orders` / `list_account_trades` |
 | Trading | `create_limit_order` / `create_market_order` / `place_limit_order` / `place_market_order` / `post_order` / `post_orders` / `cancel_order` / `cancel_orders` / `cancel_all` / `cancel_market_orders` |
-| On-chain (paper no-ops) | `approve_erc20` / `approve_erc1155_for_all` / `transfer_erc20` / `split_position` / `merge_positions` / `redeem_positions` / `setup_trading_approvals` / `setup_gasless_wallet` |
+| Paper split/merge (since 0.7.0) | `split_position` / `merge_positions` — server-backed for market positions where the server offers it (the hosted API does not yet); see the seam contract above |
+| Other on-chain (paper no-ops) | `approve_erc20` / `approve_erc1155_for_all` / `transfer_erc20` / `redeem_positions` / `setup_trading_approvals` / `setup_gasless_wallet` |
 | Rewards / scoring (honest stubs) | `get_order_scoring` / `get_orders_scoring` / `list_current_rewards` / `list_market_rewards` / `list_user_earnings_for_day` / `get_total_earnings_for_user_for_day` / `list_user_earnings_and_markets_config` / `get_reward_percentages` |
-| Builder (NotImplementedError) | `get_builder_volumes` / `list_builder_trades` / `get_builder_fee_rates` / `list_builder_leaderboard` |
+| Order heartbeat | `send_order_heartbeat` (`POST /v1/heartbeats`, dead-man's switch). **Needs an API with Polymarket's `heartbeat_id` contract.** An API still on the legacy `interval_ms` heartbeat rejects the send and registers nothing: the mirror raises `NotSupportedOnPaper` and your open orders are **not** protected. Check that the first send succeeds before relying on it. |
+| Builder (NotSupportedOnPaper) | `get_builder_volumes` / `list_builder_trades` / `get_builder_fee_rates` / `list_builder_leaderboard` |
+| Everything else py-sdk has | Present with py-sdk's signature; raises `NotSupportedOnPaper` (see [the list](#methods-that-raise-notsupportedonpaper)) |
 
 Develop and paper-test a bot here against PolySimulator (no wallet, no key, no
 gas), then run the **same code** on real Polymarket by swapping the prefix back to
@@ -521,11 +653,10 @@ clients (no second copy), so their behaviour is identical by construction.
 The [seam contract](#the-simreal-seam-contract-what-paper-mode-does-and-doesnt-do)
 above is the high-level "what diverges"; this section is the precise
 implementation reference for each seam — the exact input guards, return values,
-and edge behaviours. (A genuinely *deferred* method — the Gamma/Data reads — is
-absent and raises `AttributeError`, which is honest: the surface simply isn't
-there yet, rather than a stub that pretends and fails later. The stubs below
-instead exist, are callable, and return honest empties / raise
-`NotImplementedError`.)
+and edge behaviours. (Since 0.8.0 no py-sdk method is absent: the ones
+PolySimulator cannot serve exist and raise `NotSupportedOnPaper` at call time,
+naming the method, instead of `AttributeError`. The stubs below return honest
+empties or raise the same error.)
 
 - **EIP-712 signing & on-chain machinery** — the real-Polymarket signer /
   builder-auth path. Paper trading needs no signer, so signing is
@@ -536,22 +667,21 @@ instead exist, are callable, and return honest empties / raise
   py-sdk's flat keyword args and `SignedOrder` / `OrderResponse` /
   `CancelOrdersResponse` return models) — it just produces an inert-signed order
   (empty signature) and submits the unsigned paper body.
-- **On-chain methods are PAPER no-ops.** `approve_erc20` /
-  `approve_erc1155_for_all` / `transfer_erc20` / `split_position` /
-  `merge_positions` / `redeem_positions` / `setup_trading_approvals` /
-  `setup_gasless_wallet` are **implemented** with py-sdk's exact signatures, but
-  paper mode accepts the call (validating inputs) and **does NOT settle on-chain
-  or mutate any paper state** (no ledger write, no balance change): each returns a
-  paper transaction handle whose `.wait()` returns **instantly** with a
-  valid-format placeholder `TransactionOutcome` (`0x` + 64 hex hash,
-  `transaction_id=None`). In particular — unlike real py-sdk, which consults
-  on-chain ERC-1155 balances — `redeem_positions` / `merge_positions` do NOT
-  balance-check the position on paper, so they always succeed (the paper position
-  ledger isn't wired into the on-chain methods in this gate). py-sdk's pre-chain
-  input guards are replicated so a bot hits the SAME `UserInputError` in paper as
-  in prod (exactly-one of
-  `condition_id`/`legs`; exactly-one of `condition_id`/`market_id`/`position_id`;
-  positive amount on a combo split). **Address checks are a 40-hex FORMAT check,
+- **Market split/merge are paper API operations where the server offers them.**
+  `split_position` and `merge_positions` with `condition_id=` can change the
+  API wallet's cash and positions. Successful transaction handles carry the
+  server operation ID. Zero amounts stay local no-ops; missing endpoints (the
+  hosted API today) keep the no-op with one warning; server domain errors propagate.
+  `legs=` combo operations raise `NotImplementedError` after the input guards.
+  See the [seam contract](#the-simreal-seam-contract-what-paper-mode-does-and-doesnt-do)
+  for amount conversion, rounding and fallback details. 0.6.0 and earlier
+  treat both calls as no-ops.
+- **Other on-chain methods remain PAPER no-ops.** `approve_erc20` /
+  `approve_erc1155_for_all` / `transfer_erc20` / `redeem_positions` /
+  `setup_trading_approvals` / `setup_gasless_wallet` validate paper inputs and
+  never write to a chain or change paper balances. Their paper transaction
+  handles return immediately with a placeholder hash and `transaction_id=None`.
+  `redeem_positions` does not balance-check a position. **Address checks are a 40-hex FORMAT check,
   NOT an EIP-55 checksum.** The accepted shape matches py-sdk's
   `to_checksum_address` acceptance set — a 40-hex address with an **optional**
   `0x`/`0X` prefix, case-insensitive — so the guard accepts every input py-sdk
@@ -569,16 +699,17 @@ instead exist, are callable, and return honest empties / raise
   backend roadmap item, so these return honest empties with no fabricated data —
   a bot's reward-accounting loop runs and truthfully finds nothing (rewards
   aren't earned on paper).
-- **Builder attribution raises `NotImplementedError`.** `get_builder_volumes` /
+- **Builder attribution raises `NotSupportedOnPaper`.** `get_builder_volumes` /
   `list_builder_trades` / `get_builder_fee_rates` / `list_builder_leaderboard`
-  mirror py-sdk's signatures but raise `NotImplementedError("Builder attribution
-  is not simulated in PolySimulator paper mode.")` — there is no builder fee, no
+  mirror py-sdk's signatures but raise `NotSupportedOnPaper` ("Builder attribution
+  is not simulated in PolySimulator paper mode.") — there is no builder fee, no
   builder revenue ledger, no builder leaderboard on paper. The `builder_code=`
   kwarg on the order builders stays inert (no builder fee).
 - **Collateral / balances / positions** — the account balance/order reads ARE
   implemented (`get_balance_allowance` / `get_order` / `list_open_orders` /
-  `list_account_trades`); the wider portfolio/positions reads are deferred (see
-  the Gamma/Data row of the [compat matrix](#compat-matrix)).
+  `list_account_trades`); the public Data API portfolio/positions reads, keyed by
+  a Polygon wallet, raise `NotSupportedOnPaper` (see the
+  [compat matrix](#compat-matrix)).
 - **Realtime streams (CORE topics ARE implemented).** The async clients'
   `subscribe()` covers py-sdk's **CORE** stream topics — `market`
   (`MarketSpec` → book / price_change / last_trade), `crypto_prices`
@@ -592,9 +723,9 @@ instead exist, are callable, and return honest empties / raise
 - **RFQ** — the RFQ session flow is not simulated. The **RFQ types**
   (`RfqQuoteRequestEvent`, `RfqSession`, the enums, the rejection errors, …) DO
   re-export from the package root so a maker bot's type hints survive the prefix
-  swap; py-sdk has no synchronous `SecureClient` RFQ method, so the mirror
-  invents none, and any RFQ *action* raises `NotImplementedError("RFQ quoting is
-  not simulated in PolySimulator paper mode.")`.
+  swap, and every RFQ *action* (`fetch_rfq_status`, `open_rfq_session`, the
+  `RfqSession` methods) raises `NotSupportedOnPaper` ("RFQ quoting is not
+  simulated in PolySimulator paper mode.").
 - **`Paginator` dataframe exports** — `.to_pandas` / `.to_polars` / `.to_arrow`
   (they need pandas/polars/pyarrow) are not shipped; the paginator's
   `.first_page()` / `.iter_items()` / iteration surface is here.
@@ -827,6 +958,12 @@ intentional asymmetry:
   needed. The `condition_id:OUTCOME` colon form still works and routes to the
   condition-id book endpoint (threading the outcome through), but it is a
   PolySimulator convenience extension, not the parity path.
+- **Fee rate** — `get_fee_rate_bps(token_id)` reads `GET /v1/fee-rate` and
+  returns `fee_rate_bps`, the taker fee the matching engine actually charges on
+  that market's category (e.g. crypto 700, sports 300, geopolitics 0; resting
+  makers pay 0). It is not the PM `base_fee` flag and it is not `0`: paper fills
+  are charged fees. A condition id is resolved to one of the market's CLOB token
+  ids first; the result is cached per token.
 - **Order writes** — `create_order` / `create_market_order` / `post_order` —
   resolve the `token_id` through the market+outcome seam above and submit to the
   rich `POST /v1/orders` endpoint (with slippage/impact/position telemetry in the
@@ -898,6 +1035,14 @@ with PolySimClient() as client:
 Async generators (`aprices_stream`, `aexecutions_stream`) are available for
 `async for`. The SDK mints a short-lived WS JWT per connection automatically.
 
+Every reconnect waits out a capped exponential back-off (0.5 s, doubling to
+30 s, reset once a connection has stayed up for 10 s) and counts against
+`max_reconnects=` (default `None`: never give up). That covers a socket error,
+a clean close by the server, and a token mint that failed with `429`, `5xx` or a
+network error. When the budget is spent the last error is raised, or the stream
+simply ends if the server had closed cleanly. A `401` / `403` from the token
+mint (bad or revoked key) raises at once.
+
 ### SSE: live underlying spot
 
 The WS channel above carries **market** prices. The live **underlying spot**
@@ -920,8 +1065,21 @@ Each event is `{"event": <type>, "data": <payload>}`. The spot-bearing types are
 `crypto_source="chainlink"` (authoritative for 5m/15m settlement) or `"binance"`
 (denser ~10 Hz ticks); omit for both. With `condition_ids=[...]` the same stream
 also delivers `snapshot` / `market_price` / `orderbook` events. The async twin
-`aspot_stream` is available for `async for`. Both reconnect with exponential
-backoff and a per-connection cache-buster (so a CDN can't coalesce subscribers).
+`aspot_stream` is available for `async for`.
+
+Reconnects follow the WebSocket rules above: every reconnect, a clean close by
+the server included, counts against `max_reconnects=` and waits out a jittered
+back-off (0.5 s doubling to 30 s, reset once a connection has stayed up for
+10 s). A wait the server names is a floor: `Retry-After` on a `429`/`503`, the
+`retry_after` of an `event: error` frame, or the SSE `retry:` field. One longer
+than `max_retry_after` raises instead, with the server's wait in
+`exc.retry_after`: `RateLimitError` for a `429`, an error frame or a `retry:`
+field (checked when a reconnect would apply it), the status's own `ApiError`
+for a `503`. A reconnect re-opens the same
+subscription with a fresh cache-buster (so a CDN can't coalesce subscribers),
+and the server re-seeds it with a new `snapshot`; missed ticks are not
+replayed. If the server tags events with an SSE `id:`, the last one is sent
+back as `Last-Event-ID`.
 
 ---
 
@@ -933,6 +1091,7 @@ drop-in alias) is the same class.
 ```python
 from polysim_sdk.exceptions import (
     EdgeBlockedError,
+    OutcomeUnknownError,
     PolySimError,
     RateLimitError,
     ValidationError,
@@ -948,11 +1107,48 @@ except EdgeBlockedError as exc:
     print(f"blocked at the CDN edge — check your User-Agent: {exc}")
 except PolySimError as exc:
     print(f"other API error ({exc.status_code}): {exc}")
+
+try:
+    key = client.create_key(name="bot-2")
+except OutcomeUnknownError:
+    # Timed out after the request may have reached the server: look before
+    # trying again, or you may end up with two keys.
+    existing = client.list_keys()
 ```
 
-The client paces itself (a 50 ms floor between requests) and backs off on
-`429`/`425`/`5xx` using `Retry-After`. Opt out with `floor_interval=0.0` and
-`max_retries=0` to handle pacing yourself.
+**Pacing.** The client paces itself to the rate limit the server reports.
+Until the first response it keeps a 50 ms floor between requests; once a
+response carries `X-RateLimit-Limit-Per-Second`, request starts are spaced to
+stay under it (a free key's 2 req/s: one request every 0.55 s). When
+`X-RateLimit-Remaining` (the per-minute allowance) reaches 0, the next request
+waits for `X-RateLimit-Reset` instead of spending a `429` on the closed window.
+Pass `pace_from_headers=False` to keep only the floor, or
+`floor_interval=0.0, pace_from_headers=False, max_retries=0` to handle pacing
+and retries yourself.
+
+**Retries.** `429` waits out `Retry-After`; `425`, `502`, `503` and `504` back
+off exponentially (1 s, 1.5 s, 2.25 s; a `500` is not retried); transport
+errors back off from 0.5 s. Every
+wait is jittered so clients that failed together do not retry together; a
+`Retry-After` is a floor the jitter only adds to.
+
+**Retries never repeat a write the server cannot dedupe.** A read timeout, a
+dropped connection or a `502`/`503`/`504` can arrive after the server already
+applied the request. Reads, `DELETE`s and the writes the server dedupes on their
+`Idempotency-Key` (`place_order`, `place_orders`, `split_position`,
+`merge_positions`, `simulation.create_backtest`) are retried through these, with
+the same key on every attempt. `create_key`, `rotate_key`, `bootstrap`,
+`create_wallet`, `reset_wallet`, `reset_api_balance` and `cancel_all` are not:
+they raise `OutcomeUnknownError` (an `ApiError`, `code="OUTCOME_UNKNOWN"`) so you
+can check the state before calling again. Failures that never reached the
+server (connection refused, `425`, `429`) are retried for every call. Every
+write sends an `Idempotency-Key`.
+
+The client will not sleep longer than `max_retry_after` seconds (default `60`)
+on one `Retry-After`. A `429` that asks for more raises `RateLimitError`
+immediately, with `exc.retry_after` set to the server's value, so a long
+server-side wait never blocks a call silently. Pass `max_retry_after=None` to
+restore unlimited waiting.
 
 ### New-market warm-up `404` (retry-on-404)
 
@@ -1045,20 +1241,33 @@ At the time of writing:
 
 | Tier | rps | rpm | WS conns | Batch | API balance |
 |---|---|---|---|---|---|
-| Free | 2 | 120 | 1 | 1 | none — read only |
-| Pro | 10 | 600 | 3 | 5 | $10K |
-| Pro+ | 30 | 1800 | 10 | 10 | $25K |
+| Free | 2 | 120 | 1 | 1 | $100, one-time (no reset) |
+| Pro | 30 | 1800 | 3 | 5 | $10K |
+| Pro+ | 60 | 3600 | 10 | 10 | $25K |
 | Enterprise | 100 | 6000 | 50 | 25 | custom |
 
-`free` allows 2 requests/second up to 120/minute and is read-only (no API
-balance). Use `pro` or above for any continuously-running bot. The table is
-illustrative — always trust `client.tiers()` for the live values.
+`free` allows 2 requests/second up to 120/minute, one WebSocket connection and a
+batch size of 1. Free keys issued on or after 2026-09-05 can trade (`read` +
+`trade`) against a one-time $100 API wallet: `reset_api_balance()` is refused
+with `402 UPGRADE_REQUIRED` on free. Free trading is also capped at 100 orders
+per UTC day per account, across all of its keys; past that, orders get a `429`
+whose `Retry-After` runs to the next UTC midnight. The SDK does not sleep on a
+wait that long: it raises `RateLimitError` with `retry_after` set to it (see
+`max_retry_after` under [Errors](#errors)). Free keys issued before 2026-09-05
+stay read-only. Use `pro` or above for any continuously-running bot. The table
+is illustrative — always trust `client.tiers()` for the live values.
+
+You do not need to hard-code these limits: the client reads them from the
+`X-RateLimit-*` headers on every response and paces itself (see **Pacing**
+under [Errors](#errors)). The limiter counts fixed clock-second and
+clock-minute windows, rejected requests included, so a loop that ignores a
+`429` only digs deeper.
 
 ---
 
 ## Beta caveats
 
-During the closed-cohort phase, a few sim behaviours differ from Polymarket.
+During the open beta, a few sim behaviours differ from Polymarket.
 These are known limitations, not bugs:
 
 1. **Shared API balance across keys.** Every key a user owns draws on the same
@@ -1078,6 +1287,10 @@ These are known limitations, not bugs:
 
 ## What's included
 
+The PyPI package ships the three import packages. The example scripts and the
+test suite live in the
+[source repository](https://github.com/Bavariance/polysimulator-sdk).
+
 | Path | Purpose |
 |---|---|
 | `polysim_sdk/` | Native client: `PolySimClient` (sync) + `AsyncPolySimClient` (async), `ws`, `sse` (underlying-spot stream), `updown` (Up/Down row helpers), `pagination`, `exceptions`, `constants`. |
@@ -1095,9 +1308,9 @@ Run the test suite with `pytest`. Lint/type with `ruff check . && mypy polysim_s
 
 ## License
 
-[Apache License 2.0](./LICENSE). You may use, modify, and redistribute this
+[Apache License 2.0](https://github.com/Bavariance/polysimulator-sdk/blob/main/LICENSE). You may use, modify, and redistribute this
 SDK — including in commercial and closed-source projects — provided you keep
-the license and attribution notices (see [`NOTICE`](./NOTICE)). Apache-2.0 also
+the license and attribution notices (see [`NOTICE`](https://github.com/Bavariance/polysimulator-sdk/blob/main/NOTICE)). Apache-2.0 also
 grants an explicit patent license, which is why many companies prefer it over
 MIT for dependencies.
 

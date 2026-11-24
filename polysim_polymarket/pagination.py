@@ -38,12 +38,17 @@ class Page(Generic[T]):
     Frozen + slotted so a ported bot reads ``page.items`` / ``page.has_more`` /
     ``page.next_cursor`` / ``page.total_count`` with the same attribute names +
     types it gets on real Polymarket.
+
+    ``limit_reached`` (py-sdk 0.20.0) means the supported pagination depth
+    prevents checking for another page; it does not prove more items exist.
+    Automatic iteration stops after yielding such a page, like py-sdk.
     """
 
     items: tuple[T, ...]
     has_more: bool
     next_cursor: str | None = None
     total_count: int | None = None
+    limit_reached: bool = False
 
 
 class Paginator(Generic[T]):
@@ -88,7 +93,7 @@ class Paginator(Generic[T]):
         while True:
             page = self._fetch(cursor)
             yield page
-            if not page.has_more:
+            if page.limit_reached or not page.has_more:
                 return
             # has_more=True with no cursor is a malformed page: raise rather than
             # silently truncate (mirrors py-sdk's Paginator._iter_pages).
@@ -182,7 +187,7 @@ class AsyncPaginator(Generic[T]):
         while True:
             page = await self._fetch(cursor)
             yield page
-            if not page.has_more:
+            if page.limit_reached or not page.has_more:
                 return
             # has_more=True with no cursor is a malformed page: raise rather than
             # silently truncate (mirrors py-sdk's AsyncPaginator._iter_pages).

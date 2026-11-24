@@ -1,4 +1,5 @@
-"""Pagination iterators for the PolySimulator limit/offset endpoints.
+"""Pagination iterators for the PolySimulator limit/offset endpoints, plus the
+cursor-paged settlement history (``iter_settlements``).
 
 These walk a listing endpoint page by page and stop when a short page comes
 back (fewer rows than the page size), yielding one row at a time so callers
@@ -67,6 +68,23 @@ def iter_history(
     return _iterate(lambda off: client.history(limit=page_size, offset=off, **filters), page_size)
 
 
+def iter_settlements(
+    client: PolySimClient, *, page_size: int = _DEFAULT_PAGE, **filters: Any
+) -> Iterator[dict[str, Any]]:
+    """Yield every settled position matching ``filters`` (wallet_id, market_id,
+    from_, to), newest first. Settlements page by cursor, not offset: this
+    follows ``next_cursor`` until the server returns an empty one."""
+    cursor: str | None = None
+    while True:
+        page = client.settlements(limit=page_size, cursor=cursor, **filters)
+        yield from page.get("data") or []
+        nxt = page.get("next_cursor") or None
+        # A cursor that does not move would page forever; stop instead.
+        if nxt is None or nxt == cursor:
+            return
+        cursor = nxt
+
+
 def iter_wallets(
     client: PolySimClient, *, page_size: int = _DEFAULT_PAGE
 ) -> Iterator[dict[str, Any]]:
@@ -115,12 +133,30 @@ def aiter_history(
     return _aiterate(lambda off: client.history(limit=page_size, offset=off, **filters), page_size)
 
 
+async def aiter_settlements(
+    client: AsyncPolySimClient, *, page_size: int = _DEFAULT_PAGE, **filters: Any
+) -> AsyncIterator[dict[str, Any]]:
+    """Async: yield every settled position matching ``filters``, following
+    ``next_cursor`` like :func:`iter_settlements`."""
+    cursor: str | None = None
+    while True:
+        page = await client.settlements(limit=page_size, cursor=cursor, **filters)
+        for row in page.get("data") or []:
+            yield row
+        nxt = page.get("next_cursor") or None
+        if nxt is None or nxt == cursor:
+            return
+        cursor = nxt
+
+
 __all__ = [
     "iter_markets",
     "iter_orders",
     "iter_history",
+    "iter_settlements",
     "iter_wallets",
     "aiter_markets",
     "aiter_orders",
     "aiter_history",
+    "aiter_settlements",
 ]

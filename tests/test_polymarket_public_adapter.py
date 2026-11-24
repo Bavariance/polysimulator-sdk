@@ -68,6 +68,70 @@ def test_production_environment():
         PRODUCTION.clob_url = "https://evil.example"  # type: ignore[misc]
 
 
+def test_real_pysdk_environment_is_opaque_and_not_constructible():
+    """Document (and pin, as a living regression check) py-sdk 0.7.1's
+    ``Environment`` breaking change: it is no longer publicly constructible
+    and exposes only ``.name``.
+
+    Skipped if the real ``polymarket`` package isn't installed. If a future
+    py-sdk release makes ``Environment`` constructible again, THIS test fails
+    — that's the signal to revisit ``polysim_polymarket/environments.py``'s
+    module docstring and the "point the client at PRODUCTION, not a custom
+    Environment" swap-story guidance in ``polysim_polymarket/__init__.py``.
+    """
+    pytest.importorskip("polymarket")
+    import dataclasses
+
+    from polymarket import PRODUCTION as REAL_PRODUCTION
+    from polymarket.environments import Environment as RealEnvironment
+
+    # Bare construction raises...
+    with pytest.raises(TypeError):
+        RealEnvironment()
+    # ...and so does dataclasses.replace() (the pre-0.7.1 idiom for pointing a
+    # real py-sdk client at a custom host, used by this repo's own behavioral-
+    # parity tests before this pin bump).
+    with pytest.raises(TypeError):
+        dataclasses.replace(REAL_PRODUCTION, clob_url="https://custom.example")
+    # .name is the one field still public.
+    assert REAL_PRODUCTION.name == "production"
+    assert not hasattr(RealEnvironment, "clob_url")
+
+
+def test_paper_host_override_works_independently_of_environment(respx_mock):
+    """The mirror's paper-mode host override (``host=``) is NOT affected by
+    real py-sdk 0.7.1's ``Environment`` contraction — it never depended on
+    ``Environment`` construction in the first place.
+
+    This is the concrete "swap story" fix: since a bot can no longer point
+    REAL py-sdk at a custom host via a customised ``Environment``, the
+    accurate paper-mode instruction is "use ``host=``, not ``Environment``".
+    This test proves ``host=`` alone (default ``PRODUCTION``, no custom
+    ``Environment`` passed) is sufficient to point a paper client anywhere.
+    """
+    from polysim_polymarket import PublicClient
+
+    custom_host = "https://custom-paper-host.test"
+    respx_mock.get(f"{custom_host}/v1/book").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "market": "0xcond",
+                "asset_id": "711",
+                "bids": [{"price": "0.40", "size": "100"}],
+                "asks": [{"price": "0.60", "size": "50"}],
+            },
+        )
+    )
+    # No ``environment=`` kwarg at all — default PRODUCTION + host= override.
+    client = PublicClient(host=custom_host, api_key=API_KEY)
+    try:
+        book = client.get_order_book(token_id="711")
+        assert book.token_id == "711"
+    finally:
+        client.close()
+
+
 # ── Task 5: models ─────────────────────────────────────────────────────────
 
 
@@ -151,16 +215,21 @@ def test_price_request_namedtuple():
 
 
 def test_price_history_point_model():
+    """py-sdk 0.10.0+ shape: ``timestamp`` / ``price`` / ``resolution_seconds``."""
+    from datetime import datetime, timezone
+    from decimal import Decimal
+
     from polysim_polymarket.models import PriceHistoryPoint
 
-    # py-sdk has no PriceHistory wrapper — get_price_history returns a bare
-    # tuple of these points (see test_get_price_history_returns_bare_tuple).
-    pt = PriceHistoryPoint(t=1718600000, p=0.55)
+    pt = PriceHistoryPoint.model_validate(
+        {"timestamp": 1718600000, "price": 0.55, "resolution_seconds": 60}
+    )
+    assert pt.timestamp == datetime(2024, 6, 17, 4, 53, 20, tzinfo=timezone.utc)
+    assert pt.price == Decimal("0.55")
+    assert pt.resolution_seconds == 60
+    # The 0.9 names stay readable for one minor version.
     assert pt.t == 1718600000
     assert pt.p == 0.55
-    # t/p are strict-typed (py-sdk parity): a float t or string p is rejected.
-    pt2 = PriceHistoryPoint.model_validate({"t": 1718600060, "p": 0.56})
-    assert pt2.p == 0.56
 
 
 def test_market_model_mirrors_pysdk_field_names():
@@ -584,6 +653,28 @@ def test_get_last_trade_price_returns_model(public_client, respx_mock):
     assert ltp.price == Decimal("0.55")
     # side defaults to BUY when the book carries no explicit trade side.
     assert ltp.side in ("BUY", "SELL")
+
+
+def test_get_last_trade_price_returns_none_when_no_trade_history(public_client, respx_mock):
+    """py-sdk 0.6.0: ``get_last_trade_price`` returns ``None`` for an untraded token.
+
+    Pre-0.6.0 the mirror fabricated a ``side="BUY"`` sentinel with ``price=0``
+    for this case (its own documented fidelity gap); py-sdk's fix is exactly
+    this — return ``None`` instead of inventing a value.
+    """
+    respx_mock.get(f"{BASE_URL}/v1/book").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "market": "0xcond",
+                "asset_id": "711",
+                "bids": [{"price": "0.40", "size": "100"}],
+                "asks": [{"price": "0.60", "size": "50"}],
+                # No "last_trade_price" key at all == never traded.
+            },
+        )
+    )
+    assert public_client.get_last_trade_price(token_id="711") is None
 
 
 def test_get_last_trade_prices_returns_tuple_of_for_token(public_client, respx_mock):
@@ -1044,3 +1135,58 @@ def test_list_markets_invalid_page_size_raises(public_client):
     for bad in (0, -1, True, False, "5"):
         with pytest.raises(UserInputError):
             public_client.list_markets(page_size=bad).first_page()
+
+
+def test_list_markets_accepts_staging_summary_rows_without_id(public_client, respx_mock):
+    """Regression for #9204: ``GET /v1/markets`` ``MarketSummary`` rows carry
+    ``condition_id`` without top-level ``id`` (mock rows use only fields
+    ``MarketSummary`` has; the call sends no ``closed`` filter, which live
+    staging rejects with UNKNOWN_QUERY_PARAMETER).
+
+    ``adapt_market`` populates ``Market.id`` from ``condition_id`` when ``id``
+    is absent while preserving explicit ``id`` on Gamma-shaped payloads and
+    still rejecting payloads that carry neither identifier.
+    """
+    from pydantic import ValidationError
+
+    from polysim_polymarket.clients._common import adapt_market
+    from polysim_polymarket.models import Market
+
+    route = respx_mock.get(f"{BASE_URL}/v1/markets").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "markets": [
+                    {
+                        "condition_id": "0xcond_summary_1",
+                        "question": "Will BTC close above $100k?",
+                        "slug": "btc-above-100k",
+                        "active": True,
+                        "closed": False,
+                    },
+                    {
+                        "id": "516710",
+                        "conditionId": "0xcond_gamma_2",
+                        "question": "Gamma shaped row",
+                        "slug": "gamma-row",
+                        "active": False,
+                        "closed": True,
+                    },
+                ]
+            },
+        )
+    )
+    page = public_client.list_markets().first_page()
+    assert "closed" not in route.calls.last.request.url.params
+    assert len(page.items) == 2
+    assert isinstance(page.items[0], Market)
+    assert page.items[0].id == "0xcond_summary_1"
+    assert page.items[0].condition_id == "0xcond_summary_1"
+    assert page.items[0].state.active is True
+    assert page.items[0].state.closed is False
+    assert page.items[1].id == "516710"
+    assert page.items[1].condition_id == "0xcond_gamma_2"
+    assert page.items[1].state.closed is True
+
+    with pytest.raises(ValidationError):
+        adapt_market({"question": "Missing both id and condition_id"})

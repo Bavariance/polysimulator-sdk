@@ -368,7 +368,7 @@ def test_cancel_market_orders_missing_filter_exact_message(secure, respx_mock):
     expected = _pysdk_error_text(
         lambda: polymarket._internal.actions.orders.cancel.build_cancel_market_orders_request()
     )
-    assert expected == "At least one of market or token_id is required."
+    assert expected == "At least one of market or asset_id is required."
     with pytest.raises(UserInputError) as excinfo:
         secure.cancel_market_orders()
     assert str(excinfo.value) == expected

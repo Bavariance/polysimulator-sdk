@@ -11,8 +11,6 @@ The client still paces itself (a 50 ms floor) and backs off on 429, so a wide
 
 Usage:
     POLYSIM_API_KEY=ps_live_… python 03_async_concurrent.py
-    POLYSIM_API_KEY=ps_live_… POLYSIM_BASE_URL=https://staging-api.polysimulator.com \\
-        python 03_async_concurrent.py
 """
 
 from __future__ import annotations

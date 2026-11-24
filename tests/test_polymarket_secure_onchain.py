@@ -10,16 +10,22 @@ instant-success ``TransactionOutcome`` with a valid-format placeholder hash. The
 py-sdk input guards (exactly-one-identifier combos, positive amount, malformed
 address) are replicated so a bot hits the SAME ``UserInputError`` in paper.
 
-No respx mock is needed: the paper on-chain methods touch neither the CLOB API
-nor a chain. A bare ``SecureClient(api_key=...)`` is enough — construction does
-not open a connection, and these methods never make a request.
+``split_position`` / ``merge_positions`` with a ``condition_id`` are the one
+exception: they call the paper ``POST /v1/split`` / ``/v1/merge`` endpoints and
+fall back to this no-op when the server answers that the route does not exist
+(flag off). The fixture below mocks exactly that "route missing" answer, so
+every test here still exercises the no-op path and none touches the network;
+the executed-on-the-server path is covered in
+``test_polymarket_split_merge_server.py``.
 """
 
 from __future__ import annotations
 
 import re
 
+import httpx
 import pytest
+import respx
 
 from polysim_polymarket import SecureClient, TransactionOutcome, UserInputError
 
@@ -27,12 +33,28 @@ _HEX64 = re.compile(r"\A0x[0-9a-f]{64}\Z")
 _GOOD_ADDR = "0x" + "ab" * 20
 _OTHER_ADDR = "0x" + "cd" * 20
 _COND = "0x" + "ef" * 32  # a 64-hex condition id
+_BASE_URL = "https://api.polysimulator.test"
 
 
 @pytest.fixture
-def client() -> SecureClient:
-    """A bare paper SecureClient (no network is opened for the on-chain paths)."""
-    return SecureClient(api_key="ps_live_test")
+def client():
+    """A paper SecureClient whose server has no split/merge route (flag off).
+
+    Every other request is unmocked, so respx fails the test if an on-chain
+    method other than split/merge ever opens a connection.
+    """
+    route_missing = httpx.Response(
+        404,
+        json={"error": "HTTP_404", "message": "Not Found"},
+        headers={"X-Polysim-Code": "HTTP_404"},
+    )
+    with respx.mock(base_url=_BASE_URL, assert_all_called=False) as mock:
+        mock.post("/v1/split").mock(return_value=route_missing)
+        mock.post("/v1/merge").mock(return_value=route_missing)
+        c = SecureClient(host=_BASE_URL, api_key="ps_live_test")
+        c._client._transport._floor_interval = 0.0
+        yield c
+        c.close()
 
 
 def _assert_paper_outcome(outcome: object) -> None:
@@ -106,9 +128,10 @@ def test_split_position_by_condition_id(client: SecureClient) -> None:
     _assert_paper_outcome(handle.wait())
 
 
-def test_split_position_by_legs(client: SecureClient) -> None:
-    handle = client.split_position(legs=["0x" + "11" * 32, "0x" + "22" * 32], amount=1_000_000)
-    _assert_paper_outcome(handle.wait())
+def test_split_position_by_legs_is_refused(client: SecureClient) -> None:
+    """Combo positions are not simulated (they used to be a silent no-op)."""
+    with pytest.raises(NotImplementedError, match="Combo positions"):
+        client.split_position(legs=["0x" + "11" * 32, "0x" + "22" * 32], amount=1_000_000)
 
 
 def test_merge_positions_by_condition_id(client: SecureClient) -> None:

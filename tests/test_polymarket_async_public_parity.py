@@ -42,16 +42,17 @@ PHASE1_METHODS = [
     "get_spreads",
     "get_last_trade_price",
     "get_last_trade_prices",
-    "get_price_history",
+    "list_price_history",
     "estimate_market_price",
     "list_markets",
     "get_market",
+    "get_trading_approvals_state",
 ]
 
 # Methods that are ``async def`` (coroutines) on py-sdk's async client — i.e.
-# everything EXCEPT list_markets, which returns an AsyncPaginator synchronously.
-ASYNC_METHODS = [m for m in PHASE1_METHODS if m != "list_markets"]
-SYNC_METHODS = ["list_markets"]
+# everything EXCEPT the list_* reads, which return an AsyncPaginator synchronously.
+SYNC_METHODS = ["list_markets", "list_price_history"]
+ASYNC_METHODS = [m for m in PHASE1_METHODS if m not in SYNC_METHODS]
 
 PHASE1_PROPERTIES = ["environment"]
 

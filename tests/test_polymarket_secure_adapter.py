@@ -225,13 +225,19 @@ def test_get_notifications_empty_no_network(secure, respx_mock):
 # ── authenticated order reads ───────────────────────────────────────────────
 
 
-def test_get_order_adapts_row(secure, respx_mock):
+@pytest.mark.parametrize("identity", [
+    {},  # Older servers omit the additive fields.
+    {"source": "pending", "parent_order_id": None},
+    {"source": "filled", "parent_order_id": 802471},
+])
+def test_get_order_adapts_row(secure, respx_mock, identity):
     from polysim_polymarket import OpenOrder
 
     route = respx_mock.get(f"{BASE_URL}/v1/orders/ord_1").mock(
         return_value=httpx.Response(
             200,
             json={
+                **identity,
                 "id": "ord_1",
                 "market": "0xcond",
                 "asset_id": LONG_TOKEN,
@@ -254,6 +260,8 @@ def test_get_order_adapts_row(secure, respx_mock):
     assert order.original_size == Decimal("100")
     assert order.size_matched == Decimal("30")
     assert order.status == "LIVE"
+    assert order.source == identity.get("source")
+    assert order.parent_order_id == identity.get("parent_order_id")
     assert route.called
 
 
@@ -308,11 +316,38 @@ def test_list_open_orders_forwards_token_id_as_asset_id(secure, respx_mock):
             200, json={"limit": 100, "count": 0, "next_cursor": "LTE=", "data": []}
         )
     )
-    pag = secure.list_open_orders(token_id=LONG_TOKEN, id="ord_x")
+    pag = secure.list_open_orders(token_id=LONG_TOKEN, id="ord_x", market="0xcond")
     assert pag.first_page().items == ()
     params = dict(route.calls[0].request.url.params)
     assert params["asset_id"] == LONG_TOKEN  # token_id -> asset_id
     assert params["id"] == "ord_x"
+    assert params["market"] == "0xcond"
+
+
+@pytest.mark.parametrize("market", [None, "  "])
+def test_list_open_orders_asset_filter_requires_market(secure, respx_mock, market):
+    """py-sdk 0.20.0: an asset filter without ``market`` fails when a page is fetched."""
+    from polysim_polymarket import UserInputError
+
+    route = respx_mock.get(f"{BASE_URL}/v1/data/orders")
+    pag = secure.list_open_orders(asset_id=LONG_TOKEN, market=market)  # no error yet
+    with pytest.raises(UserInputError, match="market is required when filtering by asset_id"):
+        pag.first_page()
+    assert not route.called
+
+
+def test_list_open_orders_asset_filter_matches_real_sdk_message():
+    pytest.importorskip("polymarket")
+    from polymarket._internal.actions.account import build_list_open_orders_request
+
+    with pytest.raises(Exception) as real_exc:
+        build_list_open_orders_request(asset_id=LONG_TOKEN)
+    from polysim_polymarket import UserInputError
+    from polysim_polymarket.clients import _account
+
+    with pytest.raises(UserInputError) as mirror_exc:
+        _account.require_market_for_asset_filter(None)
+    assert str(mirror_exc.value) == str(real_exc.value)
 
 
 def test_list_account_trades_walks_cursor_and_adapts(secure, respx_mock):

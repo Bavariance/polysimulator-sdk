@@ -27,6 +27,7 @@ polymarket = pytest.importorskip("polymarket")
 
 from polymarket import PRODUCTION as REAL_PRODUCTION  # noqa: E402
 from polymarket.clients.public import PublicClient as RealPublicClient  # noqa: E402
+from polymarket.environments import _create_environment  # noqa: E402
 
 from polysim_polymarket import PublicClient as MirrorPublicClient  # noqa: E402
 
@@ -65,12 +66,15 @@ def mirror_client():
 
 @pytest.fixture
 def real_client():
-    env = replace(
-        REAL_PRODUCTION,
-        clob_url=REAL_HOST,
-        gamma_url=REAL_HOST,
-        data_url=REAL_HOST,
-        rfq_url=REAL_HOST,
+    env = _create_environment(
+        name="parity",
+        config=replace(
+            REAL_PRODUCTION._config,
+            clob_url=REAL_HOST,
+            gamma_url=REAL_HOST,
+            data_url=REAL_HOST,
+            rfq_url=REAL_HOST,
+        ),
     )
     c = RealPublicClient(environment=env)
     yield c
@@ -102,9 +106,7 @@ def _mock_both(respx_mock, *, price_side: str | None = None, price_value: str | 
         return_value=httpx.Response(200, json=_book_payload())
     )
     # Real py-sdk endpoints (httpx → respx intercepts them).
-    respx_mock.get(f"{REAL_HOST}/book").mock(
-        return_value=httpx.Response(200, json=_book_payload())
-    )
+    respx_mock.get(f"{REAL_HOST}/book").mock(return_value=httpx.Response(200, json=_book_payload()))
     respx_mock.get(f"{REAL_HOST}/midpoint").mock(
         return_value=httpx.Response(200, json={"mid": str(MID)})
     )

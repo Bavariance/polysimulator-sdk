@@ -32,6 +32,7 @@ import pytest
 polymarket = pytest.importorskip("polymarket")
 
 from polymarket.clients.async_secure import AsyncSecureClient as RealAsyncSecureClient  # noqa: E402
+from polymarket.clients.secure import SecureClient as RealSecureClient  # noqa: E402
 
 from polysim_polymarket import AsyncSecureClient as MirrorAsyncSecureClient  # noqa: E402
 from polysim_polymarket import SecureClient as MirrorSecureClient  # noqa: E402
@@ -48,7 +49,8 @@ def _public_methods(cls: type) -> set[str]:
 
 # The async twin must mirror exactly the mirror's CURRENT sync SecureClient
 # surface. Derive it from the sync client so the list can never drift stale.
-MIRROR_SYNC_METHODS = sorted(_public_methods(MirrorSecureClient))
+# ``get_price_history`` is the deprecated mirror-only alias (removed in 0.9.0).
+MIRROR_SYNC_METHODS = sorted(_public_methods(MirrorSecureClient) - {"get_price_history"})
 
 # py-sdk members that are PROPERTIES (read without call parens) — must be
 # properties on the async mirror too (a ported ``client.credentials.key`` /
@@ -68,7 +70,11 @@ def test_async_secure_client_importable_from_package_root():
 # the sync one, mirroring py-sdk exactly. ``subscribe`` (realtime streams) is
 # async-only on BOTH py-sdk and the mirror: py-sdk's sync PublicClient/SecureClient
 # have no ``subscribe``; only the async twins do.
-ASYNC_ONLY_METHODS = {"subscribe"}
+# py-sdk's async-only secure methods (``subscribe``, ``open_rfq_session`` and
+# the Perps surface), computed from the real clients so a pin move tracks them.
+ASYNC_ONLY_METHODS = {"subscribe"} | (
+    _public_methods(RealAsyncSecureClient) - _public_methods(RealSecureClient)
+)
 
 
 def test_async_twin_surface_equals_sync_surface_plus_async_only():

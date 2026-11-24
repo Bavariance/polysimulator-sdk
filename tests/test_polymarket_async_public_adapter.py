@@ -252,6 +252,12 @@ async def test_get_last_trade_price_returns_model(aclient, respx_mock):
     assert ltp.side in ("BUY", "SELL")
 
 
+async def test_get_last_trade_price_returns_none_when_no_trade_history(aclient, respx_mock):
+    """py-sdk 0.6.0: ``get_last_trade_price`` returns ``None`` for an untraded token."""
+    _book_route(respx_mock)  # no last_trade_price key == never traded
+    assert await aclient.get_last_trade_price(token_id="711") is None
+
+
 async def test_get_last_trade_prices_returns_tuple_of_for_token(aclient, respx_mock):
     _book_route(respx_mock, last_trade_price="0.55")
     out = await aclient.get_last_trade_prices(token_ids=["711", "712"])
@@ -470,3 +476,28 @@ async def test_list_markets_page_size_sets_page_boundary(aclient, respx_mock):
     assert len(page.items) == 2
     assert page.has_more is True
     assert page.next_cursor is not None
+
+
+async def test_async_list_markets_accepts_staging_summary_rows_without_id(aclient, respx_mock):
+    """Async twin for #9204: ``MarketSummary`` rows omitting ``id`` bind from ``condition_id``."""
+    respx_mock.get(f"{BASE_URL}/v1/markets").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "markets": [
+                    {
+                        "condition_id": "0xasync_c1",
+                        "question": "Async summary row",
+                        "slug": "async-summary-row",
+                        "active": True,
+                        "closed": False,
+                    }
+                ]
+            },
+        )
+    )
+    page = await aclient.list_markets().first_page()
+    assert len(page.items) == 1
+    assert page.items[0].id == "0xasync_c1"
+    assert page.items[0].condition_id == "0xasync_c1"
+    assert page.items[0].state.active is True

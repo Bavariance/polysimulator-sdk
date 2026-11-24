@@ -69,13 +69,17 @@ async def real_client():
     pytest.importorskip("polymarket")
     from polymarket import PRODUCTION as REAL_PRODUCTION
     from polymarket.clients.async_public import AsyncPublicClient as RealAsyncPublicClient
+    from polymarket.environments import _create_environment
 
-    env = replace(
-        REAL_PRODUCTION,
-        clob_url=REAL_HOST,
-        gamma_url=REAL_HOST,
-        data_url=REAL_HOST,
-        rfq_url=REAL_HOST,
+    env = _create_environment(
+        name="parity",
+        config=replace(
+            REAL_PRODUCTION._config,
+            clob_url=REAL_HOST,
+            gamma_url=REAL_HOST,
+            data_url=REAL_HOST,
+            rfq_url=REAL_HOST,
+        ),
     )
     c = RealAsyncPublicClient(environment=env)
     yield c
@@ -101,9 +105,7 @@ def _mock_both(respx_mock, *, price_side: str | None = None, price_value: str | 
     respx_mock.get(f"{MIRROR_HOST}/v1/book").mock(
         return_value=httpx.Response(200, json=_book_payload())
     )
-    respx_mock.get(f"{REAL_HOST}/book").mock(
-        return_value=httpx.Response(200, json=_book_payload())
-    )
+    respx_mock.get(f"{REAL_HOST}/book").mock(return_value=httpx.Response(200, json=_book_payload()))
     respx_mock.get(f"{REAL_HOST}/midpoint").mock(
         return_value=httpx.Response(200, json={"mid": str(MID)})
     )
@@ -224,13 +226,11 @@ async def test_async_mirror_matches_sync_mirror(mirror_client, respx_mock):
     sync = PublicClient(host=MIRROR_HOST, api_key=API_KEY)
     sync._client._transport._floor_interval = 0.0
     try:
-        assert await mirror_client.get_midpoint(token_id=TOKEN) == sync.get_midpoint(
-            token_id=TOKEN
-        )
+        assert await mirror_client.get_midpoint(token_id=TOKEN) == sync.get_midpoint(token_id=TOKEN)
         assert await mirror_client.get_spread(token_id=TOKEN) == sync.get_spread(token_id=TOKEN)
-        assert await mirror_client.get_price(
+        assert await mirror_client.get_price(token_id=TOKEN, side="BUY") == sync.get_price(
             token_id=TOKEN, side="BUY"
-        ) == sync.get_price(token_id=TOKEN, side="BUY")
+        )
         assert await mirror_client.estimate_market_price(
             token_id=TOKEN, side="BUY", amount=20
         ) == sync.estimate_market_price(token_id=TOKEN, side="BUY", amount=20)

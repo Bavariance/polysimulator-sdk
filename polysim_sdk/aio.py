@@ -28,18 +28,24 @@ from polysim_sdk._http import (
     DEFAULT_BASE_URL,
     DEFAULT_FLOOR_INTERVAL_SECONDS,
     DEFAULT_MAX_RETRIES,
+    DEFAULT_MAX_RETRY_AFTER_SECONDS,
     DEFAULT_TIMEOUT_SECONDS,
     AsyncTransport,
     unwrap_list,
 )
 from polysim_sdk._version import DEFAULT_USER_AGENT
+from polysim_sdk.client import _ENTITLEMENTS_NEEDS_WEB_SESSION
+from polysim_sdk.exceptions import PolySimError
+from polysim_sdk.simulation import AsyncSimulationNamespace
 
 
 class AsyncPolySimClient:
     """Async wrapper around the public PolySimulator REST API.
 
-    Same constructor contract as :class:`~polysim_sdk.client.PolySimClient`.
-    Use as an async context manager, or call :meth:`aclose` when done.
+    Same constructor contract as :class:`~polysim_sdk.client.PolySimClient`,
+    including ``max_retry_after``, ``pace_from_headers`` and the retry-safety
+    rules for writes. Use as an async context manager, or call
+    :meth:`aclose` when done.
     """
 
     def __init__(
@@ -51,12 +57,15 @@ class AsyncPolySimClient:
         max_retries: int = DEFAULT_MAX_RETRIES,
         floor_interval: float = DEFAULT_FLOOR_INTERVAL_SECONDS,
         user_agent: str = DEFAULT_USER_AGENT,
+        max_retry_after: float | None = DEFAULT_MAX_RETRY_AFTER_SECONDS,
+        pace_from_headers: bool = True,
     ) -> None:
-        resolved_key = api_key or os.environ.get("POLYSIM_API_KEY")
-        if not resolved_key:
-            raise ValueError("API key required. Pass api_key=... or set POLYSIM_API_KEY.")
+        # No key is allowed: public market data needs none. Such a client sends
+        # no X-API-Key header, and a call that does need a key raises
+        # ApiKeyRequiredError (HTTP 401) saying where to create one.
+        resolved_key = api_key or os.environ.get("POLYSIM_API_KEY") or None
         resolved_base = base_url or os.environ.get("POLYSIM_BASE_URL") or DEFAULT_BASE_URL
-        self._api_key = resolved_key
+        self._api_key: str | None = resolved_key
         self._transport = AsyncTransport(
             resolved_key,
             resolved_base,
@@ -64,7 +73,10 @@ class AsyncPolySimClient:
             max_retries=max_retries,
             floor_interval=floor_interval,
             user_agent=user_agent,
+            max_retry_after=max_retry_after,
+            pace_from_headers=pace_from_headers,
         )
+        self.simulation = AsyncSimulationNamespace(self._transport)
 
     @property
     def base_url(self) -> str:
@@ -134,6 +146,44 @@ class AsyncPolySimClient:
             keys=("history", "trades", "items"),
         )
 
+    async def settlements(
+        self,
+        *,
+        limit: int = 100,
+        cursor: str | None = None,
+        wallet_id: str | None = None,
+        market_id: str | None = None,
+        from_: str | None = None,
+        to: str | None = None,
+    ) -> dict[str, Any]:
+        """``GET /v1/account/settlements`` — one page of your settled positions.
+
+        One row per position a market resolution closed, newest position first
+        (ordered by ``position_id``, the paging cursor, not by settlement time): what
+        you held (``quantity``, ``avg_entry_price``, ``cost_basis``), what it
+        paid (``payout``, ``payout_per_share``), ``realized_pnl`` and
+        ``result`` (``won`` / ``lost`` / ``split`` / ``expired`` / ``partial`` /
+        ``unknown``). Numbers are strings. Returns ``{"data": [...],
+        "next_cursor": "..."}``; pass ``next_cursor`` back as ``cursor`` for
+        the next page, and an empty ``next_cursor`` means the last page (or use
+        :func:`polysim_sdk.pagination.aiter_settlements`). ``limit`` is at most
+        500. ``wallet_id`` scopes like :meth:`positions` (omitted = the API
+        wallet); ``from_`` / ``to`` bound the settlement time and ``from_`` is
+        sent under the wire name ``from``.
+        """
+        params: dict[str, Any] = {"limit": limit}
+        if cursor:
+            params["cursor"] = cursor
+        if wallet_id:
+            params["wallet_id"] = wallet_id
+        if market_id:
+            params["market_id"] = market_id
+        if from_ is not None:
+            params["from"] = from_
+        if to is not None:
+            params["to"] = to
+        return await self._transport.request("GET", "/v1/account/settlements", params=params)
+
     async def equity(
         self, *, limit: int | None = None, wallet_id: str | None = None
     ) -> list[dict[str, Any]]:
@@ -149,12 +199,22 @@ class AsyncPolySimClient:
         )
 
     async def entitlements(self) -> dict[str, Any]:
-        """``GET /v1/account/me/entitlements``."""
-        return await self._transport.request("GET", "/v1/account/me/entitlements")
+        """Not available with an API key — always raises :class:`PolySimError`.
+
+        See :meth:`polysim_sdk.client.PolySimClient.entitlements`: the endpoint
+        accepts only a signed-in web session (Bearer JWT). Use :meth:`me` and
+        :meth:`tiers` instead.
+        """
+        raise PolySimError(_ENTITLEMENTS_NEEDS_WEB_SESSION)
 
     async def reset_api_balance(self) -> dict[str, Any]:
         """``POST /v1/account/reset-api-balance``."""
-        return await self._transport.request("POST", "/v1/account/reset-api-balance", json_body={})
+        return await self._transport.request(
+            "POST",
+            "/v1/account/reset-api-balance",
+            json_body={},
+            idempotency_key=str(uuid.uuid4()),
+        )
 
     # ── Wallets ─────────────────────────────────────────────────────────
 
@@ -170,7 +230,10 @@ class AsyncPolySimClient:
     async def create_wallet(self, *, name: str, kind: str) -> dict[str, Any]:
         """``POST /v1/me/wallets`` — the request body field is ``label``."""
         return await self._transport.request(
-            "POST", "/v1/me/wallets", json_body={"label": name, "kind": kind}
+            "POST",
+            "/v1/me/wallets",
+            json_body={"label": name, "kind": kind},
+            idempotency_key=str(uuid.uuid4()),
         )
 
     async def get_wallet(self, wallet_id: str) -> dict[str, Any]:
@@ -180,7 +243,10 @@ class AsyncPolySimClient:
     async def update_wallet(self, wallet_id: str, *, name: str) -> dict[str, Any]:
         """``PATCH /v1/me/wallets/{wallet_id}`` — the request body field is ``label``."""
         return await self._transport.request(
-            "PATCH", f"/v1/me/wallets/{wallet_id}", json_body={"label": name}
+            "PATCH",
+            f"/v1/me/wallets/{wallet_id}",
+            json_body={"label": name},
+            retry_safe=True,  # setting a label twice leaves one label
         )
 
     async def archive_wallet(self, wallet_id: str) -> dict[str, Any]:
@@ -190,7 +256,10 @@ class AsyncPolySimClient:
     async def reset_wallet(self, wallet_id: str) -> dict[str, Any]:
         """``POST /v1/me/wallets/{wallet_id}/reset``."""
         return await self._transport.request(
-            "POST", f"/v1/me/wallets/{wallet_id}/reset", json_body={}
+            "POST",
+            f"/v1/me/wallets/{wallet_id}/reset",
+            json_body={},
+            idempotency_key=str(uuid.uuid4()),
         )
 
     # ── Market data ─────────────────────────────────────────────────────
@@ -410,6 +479,7 @@ class AsyncPolySimClient:
             "/v1/orders",
             json_body=body,
             idempotency_key=idempotency_key or client_order_id or str(uuid.uuid4()),
+            retry_safe=True,  # the server dedupes on the Idempotency-Key
         )
 
     async def place_orders(self, orders: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -430,6 +500,9 @@ class AsyncPolySimClient:
             "POST",
             "/v1/orders/batch",
             json_body={"orders": stamped},
+            # Each entry carries a client_order_id the server dedupes on, so
+            # a retried batch cannot place an order twice.
+            retry_safe=True,
         )
         return unwrap_list(result, keys=("orders", "results", "items"))
 
@@ -471,6 +544,7 @@ class AsyncPolySimClient:
             "POST",
             "/v1/cancel-all",
             json_body={},
+            idempotency_key=str(uuid.uuid4()),
             extra_headers={"X-Confirm-Cancel-All": "true"},
         )
 
@@ -478,6 +552,51 @@ class AsyncPolySimClient:
         """``DELETE /v1/cancel-market-orders`` — server reads the ``market`` query param."""
         return await self._transport.request(
             "DELETE", "/v1/cancel-market-orders", params={"market": market_id}
+        )
+
+    async def split_position(
+        self,
+        condition_id: str,
+        amount: str,
+        *,
+        wallet_id: int | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """``POST /v1/split`` — async twin of ``PolySimClient.split_position``."""
+        return await self._split_merge(
+            "/v1/split", condition_id, amount, wallet_id, idempotency_key
+        )
+
+    async def merge_positions(
+        self,
+        condition_id: str,
+        amount: str,
+        *,
+        wallet_id: int | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """``POST /v1/merge`` — async twin of ``PolySimClient.merge_positions``."""
+        return await self._split_merge(
+            "/v1/merge", condition_id, amount, wallet_id, idempotency_key
+        )
+
+    async def _split_merge(
+        self,
+        path: str,
+        condition_id: str,
+        amount: str,
+        wallet_id: int | None,
+        idempotency_key: str | None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"condition_id": condition_id, "amount": amount}
+        if wallet_id is not None:
+            body["wallet_id"] = wallet_id
+        return await self._transport.request(
+            "POST",
+            path,
+            json_body=body,
+            idempotency_key=idempotency_key or str(uuid.uuid4()),
+            retry_safe=True,  # the server dedupes on the Idempotency-Key
         )
 
     async def list_orders(
@@ -587,14 +706,20 @@ class AsyncPolySimClient:
         self,
         *,
         name: str,
-        tier: str = "free",
+        tier: str | None = None,
         permissions: list[str] | None = None,
     ) -> dict[str, Any]:
-        """``POST /v1/keys`` — ``tier`` defaults ``"free"``; ``permissions`` optional."""
-        body: dict[str, Any] = {"name": name, "tier": tier}
+        """``POST /v1/keys``. ``tier`` unset (the default) is omitted from the
+        request, so the server mints at your entitlement; see
+        :meth:`polysim_sdk.client.PolySimClient.create_key`."""
+        body: dict[str, Any] = {"name": name}
+        if tier is not None:
+            body["tier"] = tier
         if permissions is not None:
             body["permissions"] = permissions
-        return await self._transport.request("POST", "/v1/keys", json_body=body)
+        return await self._transport.request(
+            "POST", "/v1/keys", json_body=body, idempotency_key=str(uuid.uuid4())
+        )
 
     @classmethod
     async def bootstrap(
@@ -603,12 +728,13 @@ class AsyncPolySimClient:
         jwt: str,
         name: str,
         base_url: str | None = None,
-        tier: str = "free",
+        tier: str | None = None,
         permissions: list[str] | None = None,
         timeout: float = DEFAULT_TIMEOUT_SECONDS,
         max_retries: int = DEFAULT_MAX_RETRIES,
         floor_interval: float = DEFAULT_FLOOR_INTERVAL_SECONDS,
         user_agent: str = DEFAULT_USER_AGENT,
+        max_retry_after: float | None = DEFAULT_MAX_RETRY_AFTER_SECONDS,
     ) -> dict[str, Any]:
         """``POST /v1/keys/bootstrap`` — JWT-authed first-key mint, no key needed.
 
@@ -623,8 +749,11 @@ class AsyncPolySimClient:
             max_retries=max_retries,
             floor_interval=floor_interval,
             user_agent=user_agent,
+            max_retry_after=max_retry_after,
         )
-        body: dict[str, Any] = {"name": name, "tier": tier}
+        body: dict[str, Any] = {"name": name}
+        if tier is not None:
+            body["tier"] = tier
         if permissions is not None:
             body["permissions"] = permissions
         try:
@@ -632,6 +761,7 @@ class AsyncPolySimClient:
                 "POST",
                 "/v1/keys/bootstrap",
                 json_body=body,
+                idempotency_key=str(uuid.uuid4()),
                 extra_headers={"Authorization": f"Bearer {jwt}"},
             )
         finally:
@@ -646,17 +776,26 @@ class AsyncPolySimClient:
             "POST",
             "/v1/keys/bootstrap",
             json_body={"name": name},
+            idempotency_key=str(uuid.uuid4()),
             extra_headers={"Authorization": f"Bearer {jwt}"},
         )
 
     async def rotate_key(self, key_id: str) -> dict[str, Any]:
         """``POST /v1/keys/{key_id}/rotate``."""
-        return await self._transport.request("POST", f"/v1/keys/{key_id}/rotate", json_body={})
+        return await self._transport.request(
+            "POST",
+            f"/v1/keys/{key_id}/rotate",
+            json_body={},
+            idempotency_key=str(uuid.uuid4()),
+        )
 
     async def rename_key(self, key_id: str, *, name: str) -> dict[str, Any]:
         """``PATCH /v1/keys/{key_id}``."""
         return await self._transport.request(
-            "PATCH", f"/v1/keys/{key_id}", json_body={"name": name}
+            "PATCH",
+            f"/v1/keys/{key_id}",
+            json_body={"name": name},
+            retry_safe=True,  # setting a name twice leaves one name
         )
 
     async def delete_key(self, key_id: str) -> dict[str, Any]:
@@ -672,7 +811,9 @@ class AsyncPolySimClient:
 
     async def ws_token(self) -> dict[str, Any]:
         """``POST /v1/keys/ws-token`` — mint a short-lived (60s) WS JWT."""
-        return await self._transport.request("POST", "/v1/keys/ws-token", json_body={})
+        return await self._transport.request(
+            "POST", "/v1/keys/ws-token", json_body={}, retry_safe=True
+        )
 
     # ── Export ──────────────────────────────────────────────────────────
 
@@ -703,4 +844,36 @@ class AsyncPolySimClient:
             params["market_id"] = market_id
         return await self._transport.request(
             "GET", "/v1/export/trades.csv", params=params or None, raw=True
+        )
+
+    async def export_settlements_csv(
+        self,
+        *,
+        wallet_id: int | str | None = None,
+        from_: str | None = None,
+        to: str | None = None,
+        market_id: str | None = None,
+    ) -> str:
+        """``GET /v1/export/settlements.csv`` — settled positions as raw CSV text.
+
+        The rows of :meth:`settlements` with its columns, in the same row
+        order (by ``position_id``, newest position first), streamed in one
+        response. Paid plans only (``402`` on Free), like
+        :meth:`export_trades_csv`. ``wallet_id`` scopes the export to one
+        wallet (omitted = every wallet); ``from_`` / ``to`` bound the settlement
+        time (``from_`` is sent as ``from``); ``market_id`` filters to one
+        market. Past the server's row cap the last line is a ``# truncated``
+        note: narrow the date range to export the rest.
+        """
+        params: dict[str, Any] = {}
+        if wallet_id is not None:
+            params["wallet_id"] = wallet_id
+        if from_ is not None:
+            params["from"] = from_
+        if to is not None:
+            params["to"] = to
+        if market_id is not None:
+            params["market_id"] = market_id
+        return await self._transport.request(
+            "GET", "/v1/export/settlements.csv", params=params or None, raw=True
         )

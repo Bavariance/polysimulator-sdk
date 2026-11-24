@@ -54,7 +54,7 @@ G2_READ_METHODS = [
     "get_spreads",
     "get_last_trade_price",
     "get_last_trade_prices",
-    "get_price_history",
+    "list_price_history",
     "estimate_market_price",
     "list_markets",
     "get_market",

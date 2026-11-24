@@ -30,8 +30,10 @@ G4_ONCHAIN_METHODS = [
     "transfer_erc20",
     "split_position",
     "merge_positions",
+    "merge_multiple_positions",
     "redeem_positions",
     "setup_trading_approvals",
+    "get_trading_approvals_state",
     "setup_gasless_wallet",
 ]
 
@@ -75,15 +77,40 @@ def test_g4_method_signature_matches_pysdk(name: str) -> None:
     )
 
 
-def test_no_rfq_method_on_secure_client() -> None:
-    """py-sdk's SecureClient has no RFQ entrypoint — neither should the mirror.
+# py-sdk 0.6.0 added the requester-side Combo RFQ flow to the SYNC SecureClient
+# (previously RFQ was async-only, streaming-session-based). Of that flow, only
+# ``fetch_rfq_status`` has "rfq" in its name — ``request_combo_quote`` /
+# ``accept_combo_quote`` / ``wait_for_combo_fill`` don't. All four are
+# documented-deferred (see ``_SECURE_DEFERRED`` in
+# ``test_polymarket_full_surface_parity.py``): the mirror simulates no live
+# combo-RFQ session, so none of them are implemented.
+_RFQ_NAMED_SECURE_METHODS = frozenset({"fetch_rfq_status"})
 
-    RFQ on py-sdk is an async-only streaming feature (``polymarket.rfq``); the
-    synchronous ``SecureClient`` exposes no RFQ method. The mirror must not invent
-    one — its absence is the honest signal. (RFQ *types* still re-export at root;
-    only the client method is absent.)
+
+def test_no_rfq_method_on_secure_client() -> None:
+    """py-sdk's SecureClient RFQ-named method surface is exactly the documented
+    Combo RFQ set — the mirror implements none of them.
+
+    Pre-0.6.0 py-sdk's (sync) SecureClient had NO rfq-named method at all (RFQ
+    was async-only); this test used to assert exactly that. 0.6.0 added
+    ``fetch_rfq_status`` as part of the requester-side Combo RFQ flow, so the
+    assertion is updated to the new (still fully enumerated) set rather than
+    dropped — a THIRD rfq-named method appearing here would still fail this
+    test, same as before. The mirror invents none of them (NOT simulated on
+    paper — see ``polysim_polymarket/rfq.py``'s module docstring); RFQ *types*
+    still re-export at root regardless.
     """
-    real_rfq = [n for n in dir(RealSecureClient) if "rfq" in n.lower()]
-    mirror_rfq = [n for n in dir(MirrorSecureClient) if "rfq" in n.lower()]
-    assert real_rfq == [], f"py-sdk grew an RFQ SecureClient method (test stale?): {real_rfq}"
-    assert mirror_rfq == [], f"mirror invented an RFQ SecureClient method: {mirror_rfq}"
+    real_rfq = {n for n in dir(RealSecureClient) if "rfq" in n.lower()}
+    mirror_rfq = {n for n in dir(MirrorSecureClient) if "rfq" in n.lower()}
+    assert real_rfq == _RFQ_NAMED_SECURE_METHODS, (
+        f"py-sdk's SecureClient rfq-named method set drifted from documented "
+        f"{sorted(_RFQ_NAMED_SECURE_METHODS)}: {sorted(real_rfq)}"
+    )
+    # Since 0.8.0 the mirror carries py-sdk's rfq-named methods as generated
+    # NotSupportedOnPaper stubs (same names, nothing invented).
+    assert mirror_rfq == real_rfq, f"mirror RFQ SecureClient methods drifted: {sorted(mirror_rfq)}"
+    from polysim_polymarket import NotSupportedOnPaper
+
+    for name in sorted(mirror_rfq):
+        with pytest.raises(NotSupportedOnPaper, match=name):
+            getattr(MirrorSecureClient(api_key="ps_live_x"), name)(rfq_id="r1")

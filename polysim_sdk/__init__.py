@@ -32,10 +32,14 @@ from polysim_sdk.client import PolySimClient
 from polysim_sdk.constants import OrderType, Side
 from polysim_sdk.exceptions import (
     ApiError,
+    ApiKeyRequiredError,
+    DailyLimitReached,
     EdgeBlockedError,
+    OutcomeUnknownError,
     PolySimError,
     RateLimitError,
     ValidationError,
+    VenueUnavailableError,
 )
 from polysim_sdk.retry import retry_on_market_warmup
 
@@ -45,10 +49,14 @@ __all__ = [
     "OrderType",
     "Side",
     "ApiError",
+    "DailyLimitReached",
+    "ApiKeyRequiredError",
     "EdgeBlockedError",
+    "OutcomeUnknownError",
     "PolySimError",
     "RateLimitError",
     "ValidationError",
+    "VenueUnavailableError",
     "retry_on_market_warmup",
     "__version__",
 ]

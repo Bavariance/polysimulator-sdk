@@ -217,6 +217,41 @@ def test_get_order_book_colon_form_routes_to_condition(clob, respx_mock):
     assert book.asset_id == "c1:NO"
 
 
+COND = "0x7ad403c3508f" + "0" * 52  # a PolySim condition id shape
+
+
+def test_get_order_book_bare_condition_id_reads_the_yes_book(clob, respx_mock):
+    # Measured on prod 2026-09-19: the token-native endpoint 404s
+    # BOOK_UNAVAILABLE for a condition id even on the hottest market. A bare
+    # 0x id is never a CLOB outcome-token id, so it reads the YES book.
+    by_token = respx_mock.get(f"{BASE_URL}/v1/book").mock(
+        return_value=httpx.Response(404, json={"error": "BOOK_UNAVAILABLE"})
+    )
+    route = respx_mock.get(f"{BASE_URL}/v1/markets/{COND}/book").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "market": COND,
+                "bids": [{"price": "0.20", "size": "10"}],
+                "asks": [{"price": "0.22", "size": "10"}],
+            },
+        )
+    )
+    book = clob.get_order_book(COND)
+    assert dict(route.calls.last.request.url.params)["outcome"] == "YES"
+    assert not by_token.called
+    assert book.asset_id == COND
+    assert book.asks[0].price == "0.22"
+
+
+def test_a_bare_decimal_token_still_reads_the_token_endpoint(clob, respx_mock):
+    route = respx_mock.get(f"{BASE_URL}/v1/book").mock(
+        return_value=httpx.Response(200, json={"bids": [], "asks": [{"price": "0.6", "size": "1"}]})
+    )
+    clob.get_order_book("711")
+    assert dict(route.calls.last.request.url.params)["token_id"] == "711"
+
+
 def test_get_midpoint_colon_form_routes_to_condition(clob, respx_mock):
     route = respx_mock.get(f"{BASE_URL}/v1/markets/c1/book").mock(
         return_value=httpx.Response(
@@ -329,7 +364,7 @@ def test_stub_noops_make_no_network_calls(clob, respx_mock):
     assert clob.get_builder_trades() == []
     assert clob.post_heartbeat()["success"] is True
     assert clob.can_builder_auth() is False
-    assert clob.get_fee_rate_bps("c1") == 0
+    # get_fee_rate_bps is not a stub: it reads GET /v1/fee-rate (test_clob_fee_rate.py).
     assert clob.get_server_time() > 0
     clob.assert_level_1_auth()  # no raise
     clob.assert_builder_auth()  # no raise

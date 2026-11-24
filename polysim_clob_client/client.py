@@ -52,7 +52,7 @@ from polysim_clob_client.constants import (
     NEG_RISK_EXCHANGE_ADDRESS,
     START_CURSOR,
 )
-from polysim_clob_client.exceptions import PolyApiException
+from polysim_clob_client.exceptions import PolyApiException, PolyException
 from polysim_sdk import PolySimClient
 from polysim_sdk._http import DEFAULT_BASE_URL
 
@@ -94,7 +94,11 @@ class ClobClient:
     (``chain_id``, ``signature_type``, ``funder``, ``builder_config``) are
     accepted and ignored. The API key is resolved from, in order:
     ``api_key=`` -> ``creds.api_key`` -> ``key=`` (the "private key" slot is
-    reused as the API key) -> ``POLYSIM_API_KEY`` env.
+    reused as the API key) -> ``POLYSIM_API_KEY`` env. With none of them set
+    the client still constructs, like py-clob-client's level-0 (no-auth)
+    client: public reads work, and a call that needs a key raises
+    :class:`~polysim_sdk.exceptions.ApiKeyRequiredError` (a
+    ``PolyApiException``).
     """
 
     def __init__(
@@ -129,6 +133,10 @@ class ClobClient:
         # token_id -> (market_id, outcome) cache for long-numeric CLOB token ids
         # reverse-resolved via GET /v1/markets-by-token (see _resolve_token).
         self._token_markets: dict[str, tuple[str, str]] = {}
+        # token_id -> effective taker fee (bps) from GET /v1/fee-rate. Cached
+        # per token, as py-clob-client does: the rate is a property of the
+        # market's category, not of the moment.
+        self._fee_rates: dict[str, int] = {}
 
     # ── resource lifecycle ─────────────────────────────────────────────────
 
@@ -205,6 +213,13 @@ class ClobClient:
             outcome = outcome.upper()
             if outcome in ("YES", "NO", "UP", "DOWN") and market_id:
                 return self._client.get_book(market_id, outcome=outcome)
+        # A bare PolySim condition id (``0x…``) is never a CLOB outcome-token id
+        # (those are decimal), and the token-native endpoint answers 404
+        # BOOK_UNAVAILABLE for it — measured on prod 2026-09-19 for the hottest
+        # market, whose token id returned a full book. Read it as the YES book,
+        # the same parity seam ``_split_token`` applies to orders.
+        if tid.startswith("0x"):
+            return self._client.get_book(tid, outcome="YES")
         return self._client.get_book_by_token(tid)
 
     # ── health / time / identity ───────────────────────────────────────────
@@ -265,11 +280,19 @@ class ClobClient:
         return self.create_api_key(nonce)
 
     def set_api_creds(self, creds: ApiCreds) -> None:
-        """adapt — store creds locally and rebind the API key if one is given."""
+        """adapt — store creds locally and rebind the API key if it changed.
+
+        A new ``creds.api_key`` swaps in a fresh internal client and closes the
+        one it replaces, so its connection pool is not leaked. The same key, or
+        creds without a key, keep the existing client.
+        """
         self._creds = creds
         new_key = getattr(creds, "api_key", None)
-        if new_key:
-            self._client = PolySimClient(api_key=new_key, base_url=self._client.base_url)
+        if not new_key or new_key == getattr(self._client, "_api_key", None):
+            return
+        old = self._client
+        self._client = PolySimClient(api_key=new_key, base_url=old.base_url)
+        old.close()
 
     def get_api_keys(self) -> dict[str, Any]:
         """adapt — list your API keys (``GET /v1/keys``), wrapped py-clob-style."""
@@ -531,8 +554,72 @@ class ClobClient:
             return False
 
     def get_fee_rate_bps(self, token_id: str | None = None) -> int:
-        """adapt — paper trading is fee-free; always 0 bps."""
-        return 0
+        """adapt — the taker fee the engine charges on this token's market, in bps.
+
+        Reads ``GET /v1/fee-rate?token_id=...`` and returns its
+        ``fee_rate_bps``: the per-category taker rate PolySimulator's matching
+        engine actually charges (e.g. crypto 700, sports 300, geopolitics 0;
+        resting makers pay 0). It deliberately does NOT return ``base_fee``,
+        which mirrors Polymarket's legacy flag (``1000`` on every fee-charging
+        market) and is not a rate.
+
+        A real CLOB outcome-token id goes straight to the endpoint. A
+        condition id, or the ``condition_id:OUTCOME`` colon form, is first
+        resolved to one of the market's CLOB token ids through
+        ``GET /v1/markets/{condition_id}`` — the rate is per market, so either
+        outcome gives the same answer. A market with no CLOB token ids, or an
+        unknown token (``404``), raises rather than reporting a made-up 0.
+
+        Cached per ``token_id`` for the life of the client, like
+        py-clob-client's own fee-rate cache.
+        """
+        tid = "" if token_id is None else str(token_id)
+        cached = self._fee_rates.get(tid) if tid else None
+        if cached is not None:
+            return cached
+        clob_token = self._clob_token_for_fee(tid) if tid else ""
+        # An empty token_id is passed through so the server answers with its
+        # own 400 (``Invalid token id``), exactly as Polymarket does.
+        body = self._client._transport.request(
+            "GET", "/v1/fee-rate", params={"token_id": clob_token} if clob_token else None
+        )
+        raw = body.get("fee_rate_bps")
+        try:
+            bps = int(raw)
+        except (TypeError, ValueError):
+            raise PolyException(
+                f"GET /v1/fee-rate returned no usable fee_rate_bps for token {tid!r}: {body!r}"
+            ) from None
+        if tid:
+            self._fee_rates[tid] = bps
+        return bps
+
+    def _clob_token_for_fee(self, token_id: str) -> str:
+        """A CLOB outcome-token id ``/v1/fee-rate`` can resolve, for ``token_id``.
+
+        ``/v1/fee-rate`` only understands real CLOB token ids. A long all-digit
+        id is one already; anything else is a PolySim condition id (optionally
+        with a ``:OUTCOME`` suffix), whose token ids are read off the market.
+        """
+        if ":" not in token_id and token_id.isdigit() and len(token_id) >= _TOKEN_ID_MIN_DIGITS:
+            return token_id
+        market_id, _outcome = self._split_token(token_id)
+        market = self._client.get_market(market_id)
+        candidates: list[Any] = list(market.get("clob_token_ids") or [])
+        candidates += [
+            t.get("token_id") for t in (market.get("tokens") or []) if isinstance(t, dict)
+        ]
+        for candidate in candidates:
+            if candidate:
+                return str(candidate)
+        raise PolyApiException(
+            status_code=404,
+            message=(
+                f"market {market_id!r} has no CLOB token ids, so its fee rate cannot be "
+                "resolved; pass a CLOB outcome-token id instead"
+            ),
+            code="TOKEN_NOT_FOUND",
+        )
 
     # ── order construction (UNSIGNED) ──────────────────────────────────────
     # The single biggest behavioural difference vs py-clob-client: create_order

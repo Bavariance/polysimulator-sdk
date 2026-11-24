@@ -92,16 +92,20 @@ def _mock_mirror_book(respx_mock):
 
 def test_secure_midpoint_equals_public(secure_client, public_client, respx_mock):
     _mock_mirror_book(respx_mock)
-    assert secure_client.get_midpoint(token_id=TOKEN) == public_client.get_midpoint(
-        token_id=TOKEN
-    ) == MID
+    assert (
+        secure_client.get_midpoint(token_id=TOKEN)
+        == public_client.get_midpoint(token_id=TOKEN)
+        == MID
+    )
 
 
 def test_secure_spread_equals_public(secure_client, public_client, respx_mock):
     _mock_mirror_book(respx_mock)
-    assert secure_client.get_spread(token_id=TOKEN) == public_client.get_spread(
-        token_id=TOKEN
-    ) == SPREAD
+    assert (
+        secure_client.get_spread(token_id=TOKEN)
+        == public_client.get_spread(token_id=TOKEN)
+        == SPREAD
+    )
 
 
 def test_secure_price_buy_equals_public(secure_client, public_client, respx_mock):
@@ -179,9 +183,7 @@ def test_secure_empty_token_guard_carries_through_delegation(
         getattr(secure_client, method)(token_id="", **extra)
     with pytest.raises(UserInputError) as public_exc:
         getattr(public_client, method)(token_id="", **extra)
-    assert (
-        str(secure_exc.value) == str(public_exc.value) == "token_id is required"
-    )
+    assert str(secure_exc.value) == str(public_exc.value) == "token_id is required"
 
 
 # ── mirror SecureClient read == REAL py-sdk read ────────────────────────────
@@ -196,13 +198,17 @@ def real_public_client():
     pytest.importorskip("polymarket")
     from polymarket import PRODUCTION as REAL_PRODUCTION
     from polymarket.clients.public import PublicClient as RealPublicClient
+    from polymarket.environments import _create_environment
 
-    env = replace(
-        REAL_PRODUCTION,
-        clob_url=REAL_HOST,
-        gamma_url=REAL_HOST,
-        data_url=REAL_HOST,
-        rfq_url=REAL_HOST,
+    env = _create_environment(
+        name="parity",
+        config=replace(
+            REAL_PRODUCTION._config,
+            clob_url=REAL_HOST,
+            gamma_url=REAL_HOST,
+            data_url=REAL_HOST,
+            rfq_url=REAL_HOST,
+        ),
     )
     c = RealPublicClient(environment=env)
     yield c
@@ -210,9 +216,7 @@ def real_public_client():
 
 
 def _mock_real_endpoints(respx_mock):
-    respx_mock.get(f"{REAL_HOST}/book").mock(
-        return_value=httpx.Response(200, json=_book_payload())
-    )
+    respx_mock.get(f"{REAL_HOST}/book").mock(return_value=httpx.Response(200, json=_book_payload()))
     respx_mock.get(f"{REAL_HOST}/midpoint").mock(
         return_value=httpx.Response(200, json={"mid": str(MID)})
     )

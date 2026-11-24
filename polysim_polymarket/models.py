@@ -9,7 +9,7 @@ Phase 1 covers the CLOB read surface the foundation needs:
 
 * :class:`OrderBookLevel` / :class:`OrderBook` — mirror ``polymarket.models.clob.order_book``
 * :class:`LastTradePrice` — mirror ``polymarket.models.clob.last_trade``
-* :class:`PriceHistoryPoint` — mirror ``...clob.price_history`` (bare tuple, no wrapper)
+* :class:`PriceHistoryPoint` — mirror ``...data.analytics`` (Data API v2 price history)
 * :class:`Market` — a focused subset of ``polymarket.models.gamma.market.Market``
 
 py-sdk parses prices/sizes with a ``_DecimalFromString`` validator that accepts
@@ -20,10 +20,13 @@ exactly so the scalar types match. Timestamps mirror py-sdk's epoch-ms parsing.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass
+from datetime import date as _Date
 from datetime import datetime, timezone
 from decimal import Decimal
-from typing import Annotated, Literal, NamedTuple, TypeAlias
+from enum import Enum
+from typing import TYPE_CHECKING, Annotated, Literal, TypeAlias
 
 from pydantic import (
     AliasChoices,
@@ -31,11 +34,29 @@ from pydantic import (
     ConfigDict,
     Field,
     PrivateAttr,
+    computed_field,
     field_validator,
 )
 from pydantic import BaseModel as _PydanticBaseModel
 
+from polysim_polymarket.errors import UserInputError
+
 OrderSide = Literal["BUY", "SELL"]
+
+
+def _require_nonempty(name: str, value: object) -> str:
+    """Reject a non-string / empty value, naming the offending keyword.
+
+    Mirrors ``polymarket._internal.validation.require_nonempty``. It lives in
+    this module rather than ``clients/_common`` because ``_common`` imports
+    ``models`` (for ``PriceRequest`` et al), so the dependency edge has to point
+    models -> _common to stay acyclic; ``_common.require_nonempty`` re-exports it.
+    """
+    if not isinstance(value, str):
+        raise UserInputError(f"{name} must be a string, got {type(value).__name__}.")
+    if not value:
+        raise UserInputError(f"{name} is required")
+    return value
 
 # Mirrors ``polymarket.types.TransactionHash`` — py-sdk declares it as a bare
 # ``NewType("TransactionHash", str)`` with no runtime validation, so it is a
@@ -48,9 +69,10 @@ TransactionHash: TypeAlias = str
 # ``CONDITIONAL`` = an outcome-token position).
 AssetType: TypeAlias = Literal["COLLATERAL", "CONDITIONAL"]
 
-# Mirrors ``polymarket.models.clob.price_history.PriceHistoryInterval`` — the
-# accepted ``interval`` values for ``get_price_history``.
-PriceHistoryInterval: TypeAlias = Literal["max", "1w", "1d", "6h", "1h"]
+# Mirrors ``polymarket.models.data.common.PriceHistoryInterval`` (py-sdk 0.10.0+,
+# Data API v2) — the accepted ``interval`` values for ``list_price_history``.
+# ``1m`` is one MONTH; ``all`` was added with the v2 contract.
+PriceHistoryInterval: TypeAlias = Literal["max", "all", "1m", "1w", "1d", "6h", "1h"]
 
 
 def _require_decimal_string(value: object) -> object:
@@ -85,7 +107,26 @@ def _parse_epoch_ms_timestamp(value: object) -> object:
         raise ValueError(f"invalid epoch-ms timestamp: {value!r}") from error
 
 
+def _coerce_decimalish(value: object) -> object:
+    """Mirror py-sdk's ``models.clob._validators._coerce_decimalish``.
+
+    Used where py-sdk uses it (the rewards earnings): ``str`` / ``Decimal``
+    pass, an ``int`` / ``float`` becomes its ``str`` (so ``2.5`` is
+    ``Decimal("2.5")``, not the binary float), a ``bool`` is rejected.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"expected decimal-ish value, got bool {value!r}")
+    if isinstance(value, Decimal | str):
+        return value
+    if isinstance(value, int | float):
+        return str(value)
+    raise ValueError(f"expected decimal-ish value, got {type(value).__name__}")
+
+
 _DecimalFromString = Annotated[Decimal, BeforeValidator(_require_decimal_string)]
+_DecimalIsh = Annotated[Decimal, BeforeValidator(_coerce_decimalish)]
 _EpochMsTimestamp = Annotated[datetime | None, BeforeValidator(_parse_epoch_ms_timestamp)]
 
 
@@ -95,6 +136,32 @@ class _BaseModel(_PydanticBaseModel):
     model_config = ConfigDict(extra="ignore", frozen=True, populate_by_name=True)
 
 
+class _AssetIdCompat:
+    """Adds py-sdk 0.8.0's deprecated ``token_id`` alias for ``asset_id``.
+
+    py-sdk 0.8.0 renamed the CLOB "token" concept to "asset" (so one id can name
+    either a CTF outcome-token id or a protocol-v2 position id) and, on every
+    renamed READ model, kept ``token_id`` readable as a ``@computed_field``
+    property delegating to ``asset_id``. Upstream repeats that property in each
+    model; the mirror hoists it into this mixin because the repo's convention is
+    one shared definition rather than N copies that can drift apart.
+
+    ``@computed_field`` (not a bare ``@property``) is deliberate: it keeps
+    ``token_id`` present in ``model_dump()`` / ``model_dump_json()`` output, so a
+    ported bot that serialises a model still sees the legacy key — matching
+    upstream. Subclasses MUST declare an ``asset_id`` field.
+    """
+
+    if TYPE_CHECKING:
+        asset_id: str
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def token_id(self) -> str:
+        """Deprecated alias for :attr:`asset_id` (renamed in py-sdk 0.8.0)."""
+        return self.asset_id
+
+
 class OrderBookLevel(_BaseModel):
     """One price level. Mirrors ``polymarket.models.clob.OrderBookLevel``."""
 
@@ -102,7 +169,7 @@ class OrderBookLevel(_BaseModel):
     size: _DecimalFromString
 
 
-class OrderBook(_BaseModel):
+class OrderBook(_AssetIdCompat, _BaseModel):
     """A CLOB order book. Mirrors ``polymarket.models.clob.OrderBook``.
 
     Level ordering mirrors py-sdk's contract: ``bids`` are in **ascending** price
@@ -112,7 +179,14 @@ class OrderBook(_BaseModel):
     """
 
     market: str
-    token_id: str = Field(validation_alias="asset_id")
+    """Deprecated alias for ``condition_id``, kept for back-compat (py-sdk v0.1.0)."""
+    condition_id: str = Field(validation_alias=AliasChoices("condition_id", "market"))
+    """The market's condition id. PolySimulator's book payload keys ``market`` by
+    the condition id already, so this mirrors the same value py-sdk added as a
+    same-named field alongside the (now-deprecated) ``market`` field."""
+    asset_id: str = Field(validation_alias=AliasChoices("asset_id", "token_id"))
+    """The CLOB asset id. Renamed from ``token_id`` in py-sdk 0.8.0; the old
+    name remains readable as a deprecated computed property below."""
     timestamp: _EpochMsTimestamp = None
     bids: tuple[OrderBookLevel, ...]
     """Ascending price order, lowest bid first (best bid = ``bids[-1]``)."""
@@ -137,41 +211,135 @@ class LastTradePrice(_BaseModel):
     side: OrderSide
 
 
-class LastTradePriceForToken(_BaseModel):
-    """Last trade price tagged with its token id.
+class LastTradePriceForToken(_AssetIdCompat, _BaseModel):
+    """Last trade price tagged with its CLOB asset id.
 
     Mirrors ``polymarket.models.clob.LastTradePriceForToken`` — the element type
-    py-sdk's plural ``get_last_trade_prices`` returns (it adds ``token_id`` to
-    the price+side pair so a multi-token result is self-describing).
+    py-sdk's plural ``get_last_trade_prices`` returns (it adds ``asset_id`` to
+    the price+side pair so a multi-asset result is self-describing).
+
+    py-sdk 0.8.0 renamed the field ``token_id`` -> ``asset_id`` and introduced
+    ``LastTradePriceForAsset`` as the canonical CLASS name, keeping
+    ``LastTradePriceForToken`` as an alias for the same object. Both names are
+    re-exported here for the same reason.
     """
 
-    token_id: str
+    asset_id: str = Field(validation_alias=AliasChoices("asset_id", "token_id"))
     price: _DecimalFromString
     side: OrderSide
 
 
-class PriceRequest(NamedTuple):
-    """One ``(token_id, side)`` price request.
+LastTradePriceForAsset = LastTradePriceForToken
+"""Canonical name for an asset-specific last-trade price (py-sdk 0.8.0)."""
 
-    Mirrors ``polymarket.models.clob.requests.PriceRequest`` (a ``NamedTuple``);
-    py-sdk's ``get_prices`` takes a ``Sequence[PriceRequest]``. Positional order
-    is ``(token_id, side)`` so ``PriceRequest("711", "BUY")`` works either way.
+
+@dataclass(frozen=True, slots=True, init=False, eq=False)
+class PriceRequest:
+    """One ``(asset_id, side)`` price request.
+
+    Mirrors ``polymarket.models.clob.requests.PriceRequest``; py-sdk's
+    ``get_prices`` takes a ``Sequence[PriceRequest]``. Positional order is
+    ``(asset_id, side)`` so ``PriceRequest("711", "BUY")`` works either way.
+
+    py-sdk 0.8.0 turned this from a ``NamedTuple`` into a frozen dataclass so it
+    could accept EITHER ``asset_id`` (canonical) or ``token_id`` (deprecated)
+    while keeping the old tuple ergonomics. The mirror reproduces that verbatim,
+    including the tuple protocol below — ``__iter__`` / ``__len__`` /
+    ``__getitem__`` and an ``__eq__`` that still compares equal to a plain
+    ``(asset_id, side)`` tuple — so existing code that unpacked or compared a
+    ``PriceRequest`` as a tuple keeps working across the upgrade.
     """
 
-    token_id: str
+    asset_id: str
     side: OrderSide
+
+    def __init__(
+        self,
+        asset_id: str | None = None,
+        side: OrderSide | None = None,
+        *,
+        token_id: str | None = None,
+    ) -> None:
+        if asset_id is not None and token_id is not None:
+            raise UserInputError("asset_id and token_id are mutually exclusive")
+        value = asset_id if asset_id is not None else token_id
+        if value is None:
+            raise UserInputError("Provide exactly one of asset_id or token_id")
+        if side is None:
+            raise UserInputError("side is required")
+        field_name = "asset_id" if asset_id is not None else "token_id"
+        object.__setattr__(self, "asset_id", _require_nonempty(field_name, value))
+        object.__setattr__(self, "side", side)
+
+    def __iter__(self) -> Iterator[str | OrderSide]:
+        """Preserve the unpacking behaviour of the former named tuple."""
+        return iter((self.asset_id, self.side))
+
+    def __len__(self) -> int:
+        return 2
+
+    def __getitem__(self, index: int | slice) -> str | OrderSide | tuple[object, ...]:
+        return (self.asset_id, self.side)[index]
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, PriceRequest):
+            return self.asset_id == other.asset_id and self.side == other.side
+        if isinstance(other, tuple):
+            return (self.asset_id, self.side) == other
+        return NotImplemented
+
+    def __hash__(self) -> int:
+        return hash((self.asset_id, self.side))
+
+    @property
+    def token_id(self) -> str:
+        """Deprecated alias for :attr:`asset_id` (renamed in py-sdk 0.8.0)."""
+        return self.asset_id
 
 
 class PriceHistoryPoint(_BaseModel):
-    """One ``(t, p)`` history point. Mirrors ``polymarket.models.clob.PriceHistoryPoint``.
+    """An historical price in USDC per share.
 
-    ``get_price_history`` returns a **bare** ``tuple[PriceHistoryPoint, ...]``,
-    exactly like py-sdk — there is no ``PriceHistory`` wrapper (py-sdk has none),
-    so this point type is the whole price-history surface.
+    Mirrors ``polymarket.models.data.analytics.PriceHistoryPoint`` (py-sdk
+    0.10.0+): ``timestamp`` (UTC), ``price`` and ``resolution_seconds`` (the
+    bucket width; 0 denotes an exact tick). ``list_price_history`` yields these.
+
+    The 0.9-era ``t`` / ``p`` names stay readable as deprecated properties for
+    one minor version, so code written against ``get_price_history`` keeps
+    working while it migrates.
     """
 
-    t: int = Field(strict=True)
-    p: float = Field(strict=True)
+    timestamp: datetime
+    price: Decimal
+    resolution_seconds: int
+
+    @field_validator("timestamp", mode="before")
+    @classmethod
+    def _timestamp_from_epoch_seconds(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError("timestamp must be epoch seconds or a datetime")
+        if isinstance(value, int | float):
+            return datetime.fromtimestamp(value, tz=timezone.utc)
+        return value
+
+    @field_validator("price", mode="before")
+    @classmethod
+    def _price_from_number(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError("price must be a number")
+        if isinstance(value, float):
+            return Decimal(str(value))
+        return value
+
+    @property
+    def t(self) -> int:
+        """Deprecated 0.9 name: epoch seconds of :attr:`timestamp`. Removed in 0.9.0."""
+        return int(self.timestamp.timestamp())
+
+    @property
+    def p(self) -> float:
+        """Deprecated 0.9 name: :attr:`price` as a float. Removed in 0.9.0."""
+        return float(self.price)
 
 
 class MarketState(_BaseModel):
@@ -215,6 +383,73 @@ class Market(_BaseModel):
     # py-sdk, NOT top-level. Defaults to an empty MarketState so ``state.closed``
     # is always readable even when the payload omits the state keys.
     state: MarketState = Field(default_factory=MarketState)
+
+
+def _parse_optional_datetime(value: object) -> datetime | None:
+    """Mirror ``polymarket.models.gamma.common.parse_optional_datetime``."""
+    if value in (None, ""):
+        return None
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, str):
+        normalized = value.replace(" ", "T", 1)
+        if normalized.endswith("+00"):
+            normalized = f"{normalized}:00"
+        return datetime.fromisoformat(normalized.replace("Z", "+00:00"))
+    raise ValueError("expected a datetime")
+
+
+_GammaDatetime = Annotated[datetime | None, BeforeValidator(_parse_optional_datetime)]
+
+
+def _optional_str_id(value: object) -> object:
+    """Gamma sends numeric market/event ids; py-sdk normalises them to ``str``."""
+    return None if value is None else str(value)
+
+
+_StrId = Annotated[str | None, BeforeValidator(_optional_str_id)]
+
+
+class MarketClarificationState(str, Enum):
+    """Lifecycle state of a clarification as it is scheduled and posted on-chain.
+
+    Mirrors ``polymarket.models.gamma.clarification.MarketClarificationState``
+    (py-sdk 0.20.1; a ``StrEnum`` there, ``str``-valued here for Python 3.10).
+    """
+
+    PENDING = "pending"
+    QUEUED = "queued"
+    SUCCESS = "success"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+class MarketClarification(_BaseModel):
+    """A Gamma market clarification.
+
+    Mirrors ``polymarket.models.gamma.clarification.MarketClarification``
+    (py-sdk 0.20.1), field for field. PolySimulator does not serve the Gamma
+    clarification feed (``list_market_clarifications`` raises
+    ``NotSupportedOnPaper``); the model is here so a bot's import and type
+    annotations survive the prefix swap.
+    """
+
+    id: int
+    market_id: _StrId = Field(default=None, validation_alias="marketId")
+    event_id: _StrId = Field(default=None, validation_alias="eventId")
+    question_id: str | None = Field(default=None, validation_alias="questionId")
+    content: str | None = None
+    state: MarketClarificationState | None = None
+    clear_book: bool | None = Field(default=None, validation_alias="clearBook")
+    notify_discord: bool | None = Field(default=None, validation_alias="notifyDiscord")
+    show_in_frontend: bool | None = Field(default=None, validation_alias="showInFrontend")
+    adapter_address: str | None = Field(default=None, validation_alias="adapterAddress")
+    neg_risk_request_id: str | None = Field(default=None, validation_alias="negRiskRequestId")
+    tx_hash: TransactionHash | None = Field(default=None, validation_alias="txHash")
+    created_at: _GammaDatetime = Field(default=None, validation_alias="createdAt")
+    queued_at: _GammaDatetime = Field(default=None, validation_alias="queuedAt")
+    scheduled_for: _GammaDatetime = Field(default=None, validation_alias="scheduledFor")
+    tx_timestamp: _GammaDatetime = Field(default=None, validation_alias="txTimestamp")
 
 
 # ── authenticated account / auth models (mirror polymarket.models.clob.account
@@ -264,11 +499,11 @@ class Notification(_BaseModel):
     timestamp: _EpochMsTimestamp = None
 
 
-class MakerOrder(_BaseModel):
+class MakerOrder(_AssetIdCompat, _BaseModel):
     """Maker-side fill info on a trade. Mirrors ``polymarket.models.clob.account.MakerOrder``."""
 
     order_id: str
-    token_id: str = Field(validation_alias=AliasChoices("token_id", "asset_id"))
+    asset_id: str = Field(validation_alias=AliasChoices("asset_id", "token_id"))
     maker_address: str = ""
     owner: str = ""
     side: OrderSide
@@ -278,7 +513,7 @@ class MakerOrder(_BaseModel):
     fee_rate_bps: _DecimalFromString | None = None
 
 
-class OpenOrder(_BaseModel):
+class OpenOrder(_AssetIdCompat, _BaseModel):
     """Open order owned by an account. Mirrors ``polymarket.models.clob.account.OpenOrder``.
 
     Field names + scalar types track py-sdk so a ported bot reads
@@ -289,8 +524,16 @@ class OpenOrder(_BaseModel):
     """
 
     id: str
+    source: Literal["pending", "filled"] | None = None
+    """PolySimulator table source for fetching this ID with ``?source=``."""
+    parent_order_id: int | None = None
+    """Parent PendingOrder ID of a fill, when supplied by PolySimulator."""
     market: str = ""
-    token_id: str = Field(default="", validation_alias=AliasChoices("token_id", "asset_id"))
+    """Deprecated alias for ``condition_id``, kept for back-compat (py-sdk v0.1.0)."""
+    condition_id: str = Field(
+        default="", validation_alias=AliasChoices("condition_id", "market")
+    )
+    asset_id: str = Field(default="", validation_alias=AliasChoices("asset_id", "token_id"))
     owner: str = ""
     maker_address: str = ""
     side: OrderSide = "BUY"
@@ -335,7 +578,10 @@ OrderPostStatus: TypeAlias = Literal["live", "matched", "delayed"]
 TickSize: TypeAlias = Literal["0.1", "0.01", "0.005", "0.0025", "0.001", "0.0001"]
 
 # Mirrors ``polymarket.models.clob.order_response.OrderResponseErrorCode`` — the
-# closed set of reasons a posted order is rejected.
+# closed set of reasons a posted order is rejected. ``post_only_mode`` was added
+# alongside the pre-existing ``post_only_would_cross`` as part of py-sdk's
+# RFQ/order-rejection hardening (b14-0.3.0): a post-only order rejected because
+# the book is currently in post-only-only mode, distinct from "would cross".
 OrderResponseErrorCode: TypeAlias = Literal[
     "unmatched",
     "market_not_ready",
@@ -343,6 +589,7 @@ OrderResponseErrorCode: TypeAlias = Literal[
     "invalid_nonce",
     "invalid_expiration",
     "post_only_would_cross",
+    "post_only_mode",
     "fok_not_filled",
     "fak_not_filled",
     "unknown",
@@ -455,7 +702,7 @@ class CancelOrdersResponse(_BaseModel):
     not_canceled: dict[str, str] = Field(default_factory=dict)
 
 
-class ClobTrade(_BaseModel):
+class ClobTrade(_AssetIdCompat, _BaseModel):
     """Executed trade for an account. Mirrors ``polymarket.models.clob.account.ClobTrade``.
 
     Field names + scalar types track py-sdk. PolySimulator-absent fields carry
@@ -465,7 +712,11 @@ class ClobTrade(_BaseModel):
 
     id: str
     market: str = ""
-    token_id: str = Field(default="", validation_alias=AliasChoices("token_id", "asset_id"))
+    """Deprecated alias for ``condition_id``, kept for back-compat (py-sdk v0.1.0)."""
+    condition_id: str = Field(
+        default="", validation_alias=AliasChoices("condition_id", "market")
+    )
+    asset_id: str = Field(default="", validation_alias=AliasChoices("asset_id", "token_id"))
     owner: str = ""
     maker_address: str = ""
     taker_order_id: str = ""
@@ -520,6 +771,70 @@ class TransactionOutcome:
     transaction_id: str | None
 
 
+# ── trading-approvals state (mirror polymarket.models.trading) ────────────────
+#
+# py-sdk 0.7.0 added ``get_trading_approvals_state`` (Public + Secure, "DEV-565")
+# as a read that naturally pairs with the already-implemented
+# ``setup_trading_approvals`` no-op — a bot ported from paper to real Polymarket
+# calls this right after ``setup_trading_approvals`` to confirm approvals
+# landed. PolySimulator paper trading has no on-chain allowances to lack, so the
+# mirror's read is an HONEST always-approved stub: no missing approvals, ever.
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Erc20TradingApproval:
+    """One required ERC-20 allowance not configured for a wallet.
+
+    Mirrors ``polymarket.models.trading.Erc20TradingApproval``. Never
+    constructed on paper — the mirror's ``get_trading_approvals_state`` always
+    reports full approval — but importable so a ported bot's type hints /
+    ``isinstance`` checks resolve.
+    """
+
+    token_address: str
+    spender: str
+    amount: int
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Erc1155TradingApproval:
+    """One required ERC-1155 operator approval not configured for a wallet.
+
+    Mirrors ``polymarket.models.trading.Erc1155TradingApproval``. Never
+    constructed on paper (see :class:`Erc20TradingApproval`).
+    """
+
+    token_address: str
+    operator: str
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class MissingTradingApprovals:
+    """Trading approvals a wallet still needs to grant.
+
+    Mirrors ``polymarket.models.trading.MissingTradingApprovals``. On paper this
+    is always empty — there is nothing to approve.
+    """
+
+    erc20: tuple[Erc20TradingApproval, ...] = ()
+    erc1155: tuple[Erc1155TradingApproval, ...] = ()
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class TradingApprovalsState:
+    """Current trading-approval state for a wallet.
+
+    Mirrors ``polymarket.models.trading.TradingApprovalsState``. PolySimulator
+    paper trading has no on-chain allowances to lack, so
+    ``get_trading_approvals_state`` always returns
+    ``TradingApprovalsState(missing=MissingTradingApprovals(), is_fully_approved=True)``
+    — an honest "nothing to approve" stub, not a real allowance check.
+    """
+
+    missing: MissingTradingApprovals
+    is_fully_approved: bool
+
+
 # ── rewards / scoring read models (mirror polymarket.models.clob.rewards) ─────
 #
 # These are the element types the rewards reads return. The PolySimulator paper
@@ -564,10 +879,14 @@ class MarketRewardConfig(_BaseModel):
     total_rewards: _DecimalFromString | None = None
 
 
-class MarketRewardToken(_BaseModel):
-    """A token within a market reward. Mirrors ``...clob.rewards.MarketRewardToken``."""
+class MarketRewardToken(_AssetIdCompat, _BaseModel):
+    """An asset within a market reward. Mirrors ``...clob.rewards.MarketRewardToken``.
 
-    token_id: str
+    ``token_id`` -> ``asset_id`` in py-sdk 0.8.0; the old name stays readable via
+    :class:`_AssetIdCompat`.
+    """
+
+    asset_id: str = Field(validation_alias=AliasChoices("asset_id", "token_id"))
     outcome: str
     price: _DecimalFromString
 
@@ -599,13 +918,19 @@ class UserEarning(_BaseModel):
 
 
 class TotalUserEarning(_BaseModel):
-    """A user's total earning for a day. Mirrors ``...clob.rewards.TotalUserEarning``."""
+    """A user's total earning for a day. Mirrors ``...clob.rewards.TotalUserEarning``.
+
+    ``native_earnings`` / ``sponsored_earnings`` are py-sdk 0.14.0's breakdown.
+    Like py-sdk, every decimal here also accepts a JSON number.
+    """
 
     asset_address: str
-    asset_rate: _DecimalFromString
+    asset_rate: _DecimalIsh
     date: _EpochMsTimestamp = None
-    earnings: _DecimalFromString
+    earnings: _DecimalIsh
     maker_address: str
+    native_earnings: _DecimalIsh | None = None
+    sponsored_earnings: _DecimalIsh | None = None
 
 
 class UserRewardsConfig(_BaseModel):
@@ -658,15 +983,15 @@ RewardsPercentages: TypeAlias = dict[str, float]
 # ``from polymarket import BuilderFeeRates`` survives the prefix swap. Field names
 # + scalar types track py-sdk.
 
-# Mirrors ``polymarket.models.data.leaderboard.BuilderVolumeTimePeriod`` — the
-# accepted ``time_period`` values for the builder-volume reads.
-BuilderVolumeTimePeriod: TypeAlias = Literal["DAY", "WEEK", "MONTH", "ALL"]
+# Mirror ``polymarket.models.data.common.BuilderVolumeInterval`` /
+# ``LeaderboardWindow`` (py-sdk 0.10.0+, Data API v2): the ``interval`` of
+# ``get_builder_volumes`` and the ``window`` of ``list_builder_leaderboard``.
+BuilderVolumeInterval: TypeAlias = Literal["day", "week", "month", "all"]
+LeaderboardWindow: TypeAlias = Literal["day", "week", "month", "all"]
 
-# Mirrors ``polymarket.models.data.leaderboard.LeaderboardTimePeriod`` — the
-# accepted ``time_period`` values for the builder-leaderboard read. py-sdk keeps
-# this as a SEPARATE alias from ``BuilderVolumeTimePeriod`` (even though both are
-# the same ``Literal``) and annotates ``list_builder_leaderboard``'s
-# ``time_period`` with it, so the mirror carries it for annotation-string parity.
+# Deprecated 0.9-era names, kept importable from ``polysim_polymarket.models``
+# for one minor version (no longer root exports; py-sdk removed them in 0.10.0).
+BuilderVolumeTimePeriod: TypeAlias = Literal["DAY", "WEEK", "MONTH", "ALL"]
 LeaderboardTimePeriod: TypeAlias = Literal["DAY", "WEEK", "MONTH", "ALL"]
 
 
@@ -677,7 +1002,7 @@ class BuilderFeeRates(_BaseModel):
     taker: Decimal
 
 
-class BuilderTrade(_BaseModel):
+class BuilderTrade(_AssetIdCompat, _BaseModel):
     """A builder-attributed trade. Mirrors ``...clob.builder.BuilderTrade``."""
 
     id: str
@@ -687,7 +1012,11 @@ class BuilderTrade(_BaseModel):
     )
     builder: str
     market: str
-    token_id: str = Field(validation_alias=AliasChoices("token_id", "assetId"))
+    """Deprecated alias for ``condition_id``, kept for back-compat (py-sdk v0.1.0)."""
+    condition_id: str = Field(validation_alias=AliasChoices("condition_id", "market"))
+    asset_id: str = Field(
+        validation_alias=AliasChoices("asset_id", "assetId", "token_id")
+    )
     side: OrderSide
     size: _DecimalFromString
     size_usdc: _DecimalFromString = Field(validation_alias=AliasChoices("size_usdc", "sizeUsdc"))
@@ -717,8 +1046,43 @@ class BuilderTrade(_BaseModel):
     )
 
 
+class BuilderStanding(_BaseModel):
+    """A builder leaderboard row; volume is shares.
+
+    Mirrors ``polymarket.models.data.leaderboard.BuilderStanding``.
+    """
+
+    rank: int
+    builder_name: str
+    builder_code: str
+    profile_image: str | None = None
+    verified: bool
+    volume: Decimal
+    active_users: int
+
+
+class BuilderVolumePoint(_BaseModel):
+    """Builder volume in shares for a calendar bucket.
+
+    Mirrors ``polymarket.models.data.leaderboard.BuilderVolumePoint``.
+    """
+
+    rank: int
+    builder_name: str
+    builder_code: str
+    profile_image: str | None = None
+    verified: bool
+    volume: Decimal
+    active_users: int
+    bucket_date: _Date = Field(validation_alias=AliasChoices("date", "bucket_date"))
+
+
 class BuilderVolumeEntry(_BaseModel):
-    """A builder-volume leaderboard row. Mirrors ``...data.leaderboard.BuilderVolumeEntry``."""
+    """Deprecated 0.9-era builder-volume row (py-sdk removed it in 0.10.0).
+
+    Use :class:`BuilderVolumePoint`. Kept importable from
+    ``polysim_polymarket.models`` for one minor version.
+    """
 
     bucket_at: _EpochMsTimestamp = Field(
         default=None, validation_alias=AliasChoices("bucket_at", "dt")
@@ -735,34 +1099,53 @@ class BuilderVolumeEntry(_BaseModel):
     rank: str | None = None
 
 
+class OrderHeartbeat(_BaseModel):
+    """Acknowledgement carrying the id to send with the next order heartbeat.
+
+    Mirrors ``polymarket.models.clob.order_heartbeats.OrderHeartbeat`` (py-sdk 0.14.0).
+    """
+
+    heartbeat_id: str = Field(min_length=1, strict=True)
+
+
 __all__ = [
     "AcceptedOrder",
     "ApiKeyCreds",
     "AssetType",
     "BalanceAllowance",
     "BuilderFeeRates",
+    "BuilderStanding",
     "BuilderTrade",
     "BuilderVolumeEntry",
+    "BuilderVolumeInterval",
+    "BuilderVolumePoint",
     "BuilderVolumeTimePeriod",
     "CancelOrdersResponse",
     "ClobTrade",
     "CurrentReward",
     "CurrentRewardConfig",
     "EarningBreakdown",
+    "Erc1155TradingApproval",
+    "Erc20TradingApproval",
     "LastTradePrice",
     "LastTradePriceForToken",
     "LeaderboardTimePeriod",
+    "LeaderboardWindow",
     "MakerOrder",
     "Market",
+    "MarketClarification",
+    "MarketClarificationState",
     "MarketOrderType",
     "MarketReward",
     "MarketRewardConfig",
     "MarketRewardToken",
     "MarketState",
+    "MissingTradingApprovals",
     "Notification",
     "OpenOrder",
     "OrderBook",
     "OrderBookLevel",
+    "OrderHeartbeat",
     "OrderPostStatus",
     "OrderResponse",
     "OrderResponseErrorCode",
@@ -776,6 +1159,7 @@ __all__ = [
     "SignedOrder",
     "TickSize",
     "TotalUserEarning",
+    "TradingApprovalsState",
     "TransactionHash",
     "TransactionOutcome",
     "UserEarning",

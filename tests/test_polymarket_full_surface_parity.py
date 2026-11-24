@@ -1,40 +1,32 @@
-"""Consolidated full-surface parity + coverage-honesty gate (G7).
+"""Consolidated full-surface parity gate against the installed ``polymarket-client``.
 
-This is the single "nothing silently diverged" gate for the whole
-``polysim_polymarket`` family. The per-gate parity suites
-(``test_polymarket_public_parity`` / ``..._secure_parity`` /
-``..._secure_trading_parity`` / ``..._secure_g4_parity`` /
-``..._async_public_parity`` / ``..._async_secure_parity`` /
-``..._streams_subscribe``) each anchor one slice of the surface. This module ties
-them together and adds the axis none of them assert on their own: **coverage
-honesty** — that the set of py-sdk methods we do NOT implement is *exactly* the
-documented-deferred set, so the test fails if py-sdk grows a method we silently
-miss OR if we drop one we claim to provide.
+The single "nothing silently diverged" gate for the whole ``polysim_polymarket``
+family, pinned to ``polymarket-client==0.20.1`` (``pyproject.toml``'s dev pin).
 
-Two axes, for EVERY client we ship (``PublicClient`` / ``AsyncPublicClient`` /
-``SecureClient`` / ``AsyncSecureClient``) plus the stream ``subscribe`` surface:
+Since 0.8.0 the contract is **every public method of the four real clients
+exists on the mirror** (``PublicClient`` / ``AsyncPublicClient`` /
+``SecureClient`` / ``AsyncSecureClient``):
 
-1. **Signature parity** — for every method WE implement, its parameter names +
-   kinds + async-ness match the REAL installed ``polymarket`` counterpart's. The
-   per-request method lists are *imported* from the existing per-client parity
-   modules (reused, not re-derived) and extended with the shared
-   ``LIFECYCLE_METHODS`` (``close`` — sync on the sync clients, a coroutine on the
-   async ones) so the "EVERY implemented method" claim is literally true; the
-   ``_param_signature`` helper is the single shared copy in
-   ``tests._parity_helpers``, so this gate can never drift from the per-gate
-   anchors.
-2. **Coverage honesty** — the py-sdk methods we don't implement on each client,
-   computed live by introspection, equal the explicitly-enumerated ``DEFERRED_*``
-   set — the deferred categories documented in the README compat matrix,
-   enumerated method-by-method here. Any drift — a new py-sdk method, or a
-   regressed mirror method — fails here.
-
-Pinned against ``polymarket-client==0.1.0b13`` (the divergence-tracker pin).
+1. **Presence + signature parity** — for EVERY real public method, the mirror
+   has it with the same parameter names + kinds (``tests._parity_helpers``) and
+   the same coroutine/sync flavour. No more "deferred = absent".
+2. **Coverage honesty** — the methods the mirror does not implement by hand are
+   exactly the generated ``NotSupportedOnPaper`` stubs
+   (``polysim_polymarket/clients/_not_supported.py``), each of which raises
+   :class:`~polysim_polymarket.errors.NotSupportedOnPaper` naming itself; the
+   generated stub module, ``PARITY.md`` and the README list are current
+   (``scripts/gen_polymarket_parity.py --check``).
+3. **No mirror-only surface** beyond ``aclose`` and the deprecated
+   ``get_price_history`` alias (removed in 0.9.0).
+4. **Streams** — ``subscribe`` flavour/kind and the exact shipped spec set.
 """
 
 from __future__ import annotations
 
+import importlib.util
 import inspect
+from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -54,314 +46,297 @@ from polysim_polymarket import (  # noqa: E402
     AsyncSecureClient as MirrorAsyncSecureClient,
 )
 from polysim_polymarket import (  # noqa: E402
+    NotSupportedOnPaper,
+)
+from polysim_polymarket import (  # noqa: E402
     PublicClient as MirrorPublicClient,
 )
 from polysim_polymarket import (  # noqa: E402
     SecureClient as MirrorSecureClient,
 )
-
-# ── Reuse the per-gate parity anchors (import, never re-derive) ──────────────
-# The single source of truth for "which methods does the mirror implement" is the
-# per-gate parity suites. Importing their method lists here — and the shared
-# ``_param_signature`` from ``tests._parity_helpers`` (the one copy every parity
-# suite uses) — means this consolidated gate can never disagree with them.
 from tests._parity_helpers import _param_signature  # noqa: E402
-from tests.test_polymarket_async_public_parity import (  # noqa: E402
-    PHASE1_METHODS as ASYNC_PUBLIC_METHODS,
-)
-from tests.test_polymarket_public_parity import (  # noqa: E402
-    PHASE1_METHODS as PUBLIC_METHODS,
-)
-from tests.test_polymarket_secure_g4_parity import G4_METHODS  # noqa: E402
-from tests.test_polymarket_secure_parity import G2_METHODS  # noqa: E402
-from tests.test_polymarket_secure_trading_parity import G3_TRADING_METHODS  # noqa: E402
 
-# The mirror's SecureClient surface is the union of the G2 (reads/account/auth),
-# G3 (trading), and G4 (on-chain/rewards/builder) anchors. The async secure twin
-# mirrors exactly that set (every per-request method an ``async def``), so the same
-# list applies — both clients are checked against their respective py-sdk twin.
-SECURE_METHODS = sorted(set(G2_METHODS) | set(G3_TRADING_METHODS) | set(G4_METHODS))
+PIN = "0.20.1"
+SDK_ROOT = Path(__file__).resolve().parent.parent
 
-# Lifecycle methods present on EVERY client (sync + async). py-sdk's clients all
-# expose ``close`` — SYNC on the sync clients (``PublicClient`` / ``SecureClient``),
-# a COROUTINE on the async clients (``AsyncPublicClient`` / ``AsyncSecureClient``).
-# The per-gate parity suites anchor the per-request reads/writes but not these, so
-# they're folded into every client's checked-method set below — that's what makes
-# the gate's "EVERY implemented method" signature/async-flavour claim literally
-# true. (``aclose`` is NOT a py-sdk method — it's a mirror-only async-close alias on
-# ``AsyncPublicClient`` — so it is not a parity item; its async flavour is checked
-# by the async-public adapter suite, and it is the sanctioned mirror-only name in
-# ``test_no_mirror_only_surface_methods_beyond_known_conveniences`` below.)
-LIFECYCLE_METHODS = ["close"]
+_CLIENT_CASES = [
+    ("PublicClient", RealPublicClient, MirrorPublicClient),
+    ("AsyncPublicClient", RealAsyncPublicClient, MirrorAsyncPublicClient),
+    ("SecureClient", RealSecureClient, MirrorSecureClient),
+    ("AsyncSecureClient", RealAsyncSecureClient, MirrorAsyncSecureClient),
+]
+
+#: Mirror-only public methods, with the release that removes them (if any).
+_MIRROR_ONLY = {"aclose", "get_price_history"}
 
 
 def _public_method_names(cls: type) -> set[str]:
-    """Public (non-dunder, non-underscore) method names on ``cls``."""
-    return {
-        name
-        for name, _ in inspect.getmembers(cls, predicate=inspect.isfunction)
-        if not name.startswith("_")
-    }
+    """Public (non-dunder, non-underscore) method names on ``cls``.
+
+    Class and static methods count (``SecureClient.create`` is a classmethod,
+    which ``inspect.isfunction`` on the bound attribute would miss).
+    """
+    names = set()
+    for name in dir(cls):
+        if name.startswith("_"):
+            continue
+        raw = inspect.getattr_static(cls, name)
+        if isinstance(raw, classmethod | staticmethod) or inspect.isfunction(raw):
+            names.add(name)
+    return names
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Documented-deferred sets (the README compat-matrix "Deferred" rows, made
-# machine-checkable). Each name below is a method REAL py-sdk exposes on that
-# client that the mirror deliberately does NOT implement yet. These are the
-# Gamma/Data reads (events, series, tags, comments, sports, portfolio/positions,
-# equity, leaderboards, combo markets, public-profile, search, accounting-export)
-# plus the rewards-engine reads that the PUBLIC client doesn't share, and a few
-# auth/notification lifecycle methods on the secure clients. If py-sdk grows a
-# method we silently miss, or the mirror drops one it claims, the
-# ``test_*_coverage_is_exactly_documented_deferred`` cases below fail.
-# ─────────────────────────────────────────────────────────────────────────────
-
-# Gamma + Data API reads (markets/events/series/tags/comments/sports/positions/
-# portfolio/leaderboards/combo/search) + the accounting-snapshot export. These
-# are common to BOTH the sync and async PUBLIC clients.
-_PUBLIC_DEFERRED = frozenset(
-    {
-        # accounting export (CSV download helper)
-        "download_accounting_snapshot",
-        # gamma event / series / tag / comment / sports reads
-        "get_comment_thread",
-        "get_event",
-        "get_event_live_volumes",
-        "get_event_tags",
-        "get_market_holders",
-        "get_market_tags",
-        "get_open_interests",
-        "get_portfolio_values",
-        "get_public_profile",
-        "get_related_tag_resources",
-        "get_related_tags",
-        "get_series",
-        "get_sports",
-        "get_sports_market_types",
-        "get_tag",
-        "get_traded_market_count",
-        "list_activity",
-        "list_closed_positions",
-        "list_combo_markets",
-        "list_combo_positions",
-        "list_comments",
-        "list_comments_by_user_address",
-        "list_events",
-        "list_market_positions",
-        "list_positions",
-        "list_series",
-        "list_tags",
-        "list_teams",
-        "list_trader_leaderboard",
-        "list_trades",
-        "search",
-        # builder + rewards-engine reads — the PUBLIC client surfaces these, but
-        # the mirror only stubs them on the SECURE client (where a bot's
-        # reward-accounting loop lives); on the public client they're deferred.
-        "get_builder_volumes",
-        "list_builder_leaderboard",
-        "list_builder_trades",
-        "list_current_rewards",
-        "list_market_rewards",
-    }
-)
-
-# The secure clients implement the builder/rewards stubs (G4), so those names are
-# NOT deferred there. What IS deferred on the secure surface is the same Gamma/Data
-# read family as the public client (minus the builder/rewards names, which are
-# implemented) PLUS two auth/notification lifecycle methods py-sdk's secure client
-# adds (``end_authentication`` / ``drop_notifications``).
-_SECURE_GAMMA_DATA_DEFERRED = frozenset(
-    {
-        "download_accounting_snapshot",
-        "get_comment_thread",
-        "get_event",
-        "get_event_live_volumes",
-        "get_event_tags",
-        "get_market_holders",
-        "get_market_tags",
-        "get_open_interests",
-        "get_portfolio_values",
-        "get_public_profile",
-        "get_related_tag_resources",
-        "get_related_tags",
-        "get_series",
-        "get_sports",
-        "get_sports_market_types",
-        "get_tag",
-        "get_traded_market_count",
-        "list_activity",
-        "list_closed_positions",
-        "list_combo_markets",
-        "list_combo_positions",
-        "list_comments",
-        "list_comments_by_user_address",
-        "list_events",
-        "list_market_positions",
-        "list_positions",
-        "list_series",
-        "list_tags",
-        "list_teams",
-        "list_trader_leaderboard",
-        "list_trades",
-        "search",
-    }
-)
-
-# Sync SecureClient: the Gamma/Data family + the two auth/notification lifecycle
-# methods. (``end_authentication`` is py-sdk's wallet-auth finaliser; the mirror
-# has no wallet auth — paper auth is a single API key. ``drop_notifications`` is
-# the notifications-clear write; the mirror ships only the ``get_notifications``
-# read.)
-_SECURE_DEFERRED = _SECURE_GAMMA_DATA_DEFERRED | frozenset(
-    {"end_authentication", "drop_notifications"}
-)
-
-# Async SecureClient: everything the sync secure client defers, plus
-# ``open_rfq_session`` — py-sdk's async-only RFQ maker-session opener (the mirror
-# ships the RFQ *types* but simulates no RFQ session, so the action method is
-# deferred; documented in the README's RFQ row).
-_ASYNC_SECURE_DEFERRED = _SECURE_DEFERRED | frozenset({"open_rfq_session"})
+#: Mirror-only keywords a method may add after py-sdk's parameters.
+_MIRROR_EXTRA_PARAMS = {
+    "subscribe": {"queue_size"},
+    # ``host`` points a paper client at a PolySimulator deployment; ``**_ignored``
+    # swallows py-sdk's on-chain-only kwargs on the paper constructor.
+    "create": {"host", "_ignored"},
+}
 
 
-# Each client paired with: its real twin, its mirror, the implemented-method list
-# (the per-gate anchors PLUS the shared ``LIFECYCLE_METHODS``), and its
-# documented-deferred set.
-_CLIENT_CASES = [
-    (
-        "PublicClient",
-        RealPublicClient,
-        MirrorPublicClient,
-        [*PUBLIC_METHODS, *LIFECYCLE_METHODS],
-        _PUBLIC_DEFERRED,
-    ),
-    (
-        "AsyncPublicClient",
-        RealAsyncPublicClient,
-        MirrorAsyncPublicClient,
-        [*ASYNC_PUBLIC_METHODS, *LIFECYCLE_METHODS],
-        _PUBLIC_DEFERRED,
-    ),
-    (
-        "SecureClient",
-        RealSecureClient,
-        MirrorSecureClient,
-        [*SECURE_METHODS, *LIFECYCLE_METHODS],
-        _SECURE_DEFERRED,
-    ),
-    (
-        "AsyncSecureClient",
-        RealAsyncSecureClient,
-        MirrorAsyncSecureClient,
-        [*SECURE_METHODS, *LIFECYCLE_METHODS],
-        _ASYNC_SECURE_DEFERRED,
-    ),
-]
+def _is_stub(cls: type, name: str) -> bool:
+    return getattr(cls, name).__module__.endswith("._not_supported")
 
-# Flattened (client_name, method) params for the per-method signature/async checks.
-_SIGNATURE_PARAMS = [
-    pytest.param(client_name, real, mirror, method, id=f"{client_name}.{method}")
-    for client_name, real, mirror, methods, _deferred in _CLIENT_CASES
-    for method in methods
+
+def _load_generator() -> Any:
+    spec = importlib.util.spec_from_file_location(
+        "gen_polymarket_parity", SDK_ROOT / "scripts" / "gen_polymarket_parity.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_ALL_PARAMS = [
+    pytest.param(name, real, mirror, method, id=f"{name}.{method}")
+    for name, real, mirror in _CLIENT_CASES
+    for method in sorted(_public_method_names(real))
 ]
 
 
-# ── 1. Signature + async-ness parity, every implemented method, every client ──
+def test_pin_is_the_installed_polymarket_client() -> None:
+    assert polymarket.__version__ == PIN, (
+        f"polymarket-client {polymarket.__version__} installed; the mirror tracks {PIN}"
+    )
 
 
-@pytest.mark.parametrize(("client_name", "real", "mirror", "method"), _SIGNATURE_PARAMS)
-def test_implemented_method_signature_matches_pysdk(
+# ── 1. Every real method: present, same parameters, same flavour ──────────────
+
+
+@pytest.mark.parametrize(("client_name", "real", "mirror", "method"), _ALL_PARAMS)
+def test_every_pysdk_method_exists_with_the_same_signature(
     client_name: str, real: type, mirror: type, method: str
 ) -> None:
-    """For every method WE implement, the parameter names + kinds match py-sdk's.
-
-    (Annotations/defaults are excluded, exactly as the per-gate anchors do — a
-    port is mechanical iff the same call expression binds identically.)
-    """
-    assert hasattr(real, method), f"py-sdk's {client_name} lacks {method} (pin moved?)"
     assert hasattr(mirror, method), f"mirror's {client_name} is missing {method}"
     real_sig = _param_signature(real, method)
     mirror_sig = _param_signature(mirror, method)
+    extra = _MIRROR_EXTRA_PARAMS.get(method, set())
+    mirror_sig = [p for p in mirror_sig if p[0] not in extra]
     assert mirror_sig == real_sig, (
         f"{client_name}.{method} signature drift:\n"
         f"  py-sdk: {real_sig}\n"
         f"  mirror: {mirror_sig}"
     )
+    assert inspect.iscoroutinefunction(getattr(mirror, method)) == (
+        inspect.iscoroutinefunction(getattr(real, method))
+    ), f"{client_name}.{method}: coroutine flavour differs from py-sdk"
 
 
-@pytest.mark.parametrize(("client_name", "real", "mirror", "method"), _SIGNATURE_PARAMS)
-def test_implemented_method_async_flavor_matches_pysdk(
-    client_name: str, real: type, mirror: type, method: str
+def test_inventory_includes_class_and_static_methods() -> None:
+    """``create`` is in the gate and the generator's inventory, with its kind."""
+    assert "create" in _public_method_names(RealSecureClient)
+    assert "create" in _public_method_names(RealAsyncSecureClient)
+    gen = _load_generator()
+
+    class Sample:
+        def inst(self) -> None: ...
+
+        @classmethod
+        def klass(cls) -> None: ...
+
+        @staticmethod
+        def static() -> None: ...
+
+        @property
+        def prop(self) -> int:
+            return 1
+
+    assert set(gen._public_methods(Sample)) == {"inst", "klass", "static"}
+    assert [gen._method_kind(Sample, n) for n in ("inst", "klass", "static", "prop")] == [
+        "method",
+        "classmethod",
+        "staticmethod",
+        None,
+    ]
+    assert gen._render_signature(Sample.klass, "classmethod") == ["cls"]
+    assert gen._render_signature(Sample.static, "staticmethod") == []
+    assert gen._render_signature(Sample.inst) == ["self"]
+
+
+def test_class_method_stubs_render_as_class_methods() -> None:
+    gen = _load_generator()
+
+    class Real:
+        @classmethod
+        def build(cls, *, key: str) -> None: ...
+
+    data = gen.collect()
+    info = dict(data["SecureClient"])
+    info["real"] = {"build": Real.build}
+    info["kinds"] = {"build": "classmethod"}
+    info["stubs"] = ["build"]
+    data["SecureClient"] = info
+    original = dict(gen.UNSUPPORTED)
+    gen.UNSUPPORTED["perps"] = (original["perps"][0], (*original["perps"][1], "build"))
+    try:
+        source = gen.render_stubs(data)
+    finally:
+        gen.UNSUPPORTED.clear()
+        gen.UNSUPPORTED.update(original)
+    namespace: dict[str, Any] = {}
+    exec(compile(source, "<stubs>", "exec"), namespace)
+    stub_cls = namespace["SecureClientNotSupported"]
+    assert isinstance(inspect.getattr_static(stub_cls, "build"), classmethod)
+    with pytest.raises(NotSupportedOnPaper):
+        stub_cls.build(key="x")
+
+
+# ── 2. Coverage honesty: stubs == real - hand-implemented, and they raise ─────
+
+
+def _dummy_args(fn: Any) -> tuple[list[Any], dict[str, Any]]:
+    args: list[Any] = []
+    kwargs: dict[str, Any] = {}
+    for p in inspect.signature(fn).parameters.values():
+        if p.name == "self" or p.default is not inspect.Parameter.empty:
+            continue
+        if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD):
+            args.append("x")
+        elif p.kind is p.KEYWORD_ONLY:
+            kwargs[p.name] = "x"
+    return args, kwargs
+
+
+_STUB_PARAMS = [
+    pytest.param(name, mirror, method, id=f"{name}.{method}")
+    for name, real, mirror in _CLIENT_CASES
+    for method in sorted(_public_method_names(real))
+    if _is_stub(mirror, method)
+]
+
+
+@pytest.mark.parametrize(("client_name", "mirror", "method"), _STUB_PARAMS)
+async def test_every_stub_raises_not_supported_on_paper_naming_itself(
+    client_name: str, mirror: type, method: str
 ) -> None:
-    """Each implemented method is a coroutine fn iff py-sdk's same method is.
-
-    A ported ``await client.get_midpoint(...)`` only binds if BOTH sides agree on
-    the coroutine/sync flavour — the sync clients have zero coroutines; the async
-    clients' per-request reads/writes are ``async def`` while the ``list_*`` reads
-    stay sync (returning an ``AsyncPaginator``). Whatever py-sdk does, the mirror
-    must match.
-    """
-    real_is_coro = inspect.iscoroutinefunction(getattr(real, method))
-    mirror_is_coro = inspect.iscoroutinefunction(getattr(mirror, method))
-    assert mirror_is_coro == real_is_coro, (
-        f"{client_name}.{method}: py-sdk coroutine={real_is_coro}, "
-        f"mirror coroutine={mirror_is_coro} — flavour must match for the prefix swap"
-    )
-
-
-# ── 2. Coverage honesty: deferred set is EXACTLY the documented set ───────────
+    client = mirror(api_key="ps_live_test")
+    fn = getattr(client, method)
+    args, kwargs = _dummy_args(fn)
+    with pytest.raises(NotSupportedOnPaper) as exc:
+        result = fn(*args, **kwargs)
+        if inspect.isawaitable(result):
+            await result
+    assert exc.value.method == method
+    assert method in str(exc.value)
+    assert isinstance(exc.value, NotImplementedError)
+    close = client.close()
+    if inspect.isawaitable(close):
+        await close
 
 
 @pytest.mark.parametrize(
-    ("client_name", "real", "mirror", "deferred"),
-    [
-        pytest.param(name, real, mirror, deferred, id=name)
-        for name, real, mirror, _methods, deferred in _CLIENT_CASES
-    ],
+    ("client_name", "real", "mirror"),
+    [pytest.param(n, r, m, id=n) for n, r, m in _CLIENT_CASES],
 )
-def test_coverage_is_exactly_documented_deferred(
-    client_name: str, real: type, mirror: type, deferred: frozenset[str]
+def test_stubs_are_exactly_the_methods_not_implemented_by_hand(
+    client_name: str, real: type, mirror: type
 ) -> None:
-    """The py-sdk methods the mirror does NOT implement == the documented-deferred set.
-
-    Computed live: ``real_surface - mirror_surface``, ignoring the async-only
-    ``subscribe`` (its parity is the stream gate below) and mirror-only conveniences
-    (``aclose``). If py-sdk grows a method we silently miss, it lands in the
-    computed set but not the documented one → ``missing_from_docs`` non-empty →
-    FAIL. If the mirror drops a method it claims to provide, the documented set
-    over-promises → ``no_longer_deferred`` non-empty → FAIL.
-    """
     real_surface = _public_method_names(real)
-    mirror_surface = _public_method_names(mirror)
-    # ``subscribe`` is the streams gate's concern (checked separately); exclude it
-    # from the read/write coverage diff so it doesn't masquerade as "deferred".
-    computed_deferred = (real_surface - mirror_surface) - {"subscribe"}
+    stubs = {m for m in _public_method_names(mirror) if _is_stub(mirror, m)}
+    hand = {m for m in _public_method_names(mirror) if not _is_stub(mirror, m)}
+    assert stubs <= real_surface, f"{client_name}: stub for non-py-sdk {stubs - real_surface}"
+    assert stubs | (hand & real_surface) == real_surface
+    assert not stubs & hand
 
-    missing_from_docs = computed_deferred - deferred
-    no_longer_deferred = deferred - computed_deferred
-    assert not missing_from_docs, (
-        f"{client_name}: py-sdk exposes method(s) the mirror neither implements nor "
-        f"documents as deferred — coverage dishonesty: {sorted(missing_from_docs)}"
-    )
-    assert not no_longer_deferred, (
-        f"{client_name}: the documented-deferred set names method(s) NOT actually "
-        f"missing from the mirror (mirror grew them, or py-sdk dropped them) — stale "
-        f"deferral claim: {sorted(no_longer_deferred)}"
-    )
+
+def _stale_artefacts(gen: Any, root: Path) -> list[str]:
+    """Generator outputs whose file differs from what the generator renders now.
+
+    The stub module is compared at the path it was imported from, so the
+    clean-venv wheel run (RELEASING.md) checks the stubs the wheel ships. A
+    repo-only document the wheel run does not copy (``PARITY.md``) is skipped
+    there; in the source tree (``root`` holds the package) every output must
+    exist.
+    """
+    import polysim_polymarket.clients._not_supported as shipped_stubs
+
+    source_tree = (root / "polysim_polymarket").is_dir()
+    stale = []
+    for path, content in gen.outputs().items():
+        target = Path(shipped_stubs.__file__) if path == gen.STUB_PATH else path
+        if not target.exists() and not source_tree:
+            continue
+        if not target.exists() or target.read_text(encoding="utf-8") != content:
+            stale.append(path.name)
+    return stale
+
+
+def test_generated_artefacts_are_current() -> None:
+    """``_not_supported.py``, ``PARITY.md`` and the README list match the generator."""
+    gen = _load_generator()
+    assert gen.PIN == PIN
+    stale = _stale_artefacts(gen, SDK_ROOT)
+    assert not stale, f"run scripts/gen_polymarket_parity.py: stale {stale}"
+
+
+def test_artefact_check_runs_from_a_wheel_verification_directory(tmp_path: Path) -> None:
+    """RELEASING.md's clean-venv run copies ``tests/``, ``scripts/`` and
+    ``README.md`` but not the package or ``PARITY.md``: the check must use the
+    installed stubs, skip the missing doc, and still catch a stale README."""
+    import types
+
+    import polysim_polymarket.clients._not_supported as shipped_stubs
+
+    stub_text = Path(shipped_stubs.__file__).read_text(encoding="utf-8")
+    readme = tmp_path / "README.md"
+    readme.write_text("current", encoding="utf-8")
+    missing_stub = tmp_path / "polysim_polymarket" / "clients" / "_not_supported.py"
+    rendered = {
+        missing_stub: stub_text,
+        tmp_path / "PARITY.md": "parity",
+        readme: "current",
+    }
+    gen = types.SimpleNamespace(STUB_PATH=missing_stub, outputs=lambda: rendered)
+    assert _stale_artefacts(gen, tmp_path) == []
+    rendered[readme] = "regenerated"
+    assert _stale_artefacts(gen, tmp_path) == ["README.md"]
+    rendered[missing_stub] = stub_text + "# drift\n"
+    assert _stale_artefacts(gen, tmp_path) == ["_not_supported.py", "README.md"]
+
+
+def test_artefact_check_requires_every_output_in_the_source_tree(tmp_path: Path) -> None:
+    import types
+
+    import polysim_polymarket.clients._not_supported as shipped_stubs
+
+    (tmp_path / "polysim_polymarket").mkdir()
+    stub_path = Path(shipped_stubs.__file__)
+    rendered = {
+        stub_path: stub_path.read_text(encoding="utf-8"),
+        tmp_path / "PARITY.md": "parity",
+    }
+    gen = types.SimpleNamespace(STUB_PATH=stub_path, outputs=lambda: rendered)
+    assert _stale_artefacts(gen, tmp_path) == ["PARITY.md"]
 
 
 def test_no_mirror_only_surface_methods_beyond_known_conveniences() -> None:
-    """The mirror exposes no method py-sdk lacks, beyond a tiny known allowlist.
-
-    A mirror-only method would break the prefix swap (a bot writing it can't move
-    to real Polymarket). The only sanctioned mirror-only names are ``aclose`` (an
-    async-close alias the async clients add for the ``polysim_sdk`` transport)
-    and ``subscribe`` (async-only on BOTH py-sdk and the mirror, but the mirror
-    keeps it on the same async clients). Anything else is an accidental divergence.
-    """
-    allowed_mirror_only = {"aclose", "subscribe"}
-    for client_name, real, mirror, _methods, _deferred in _CLIENT_CASES:
-        extra = _public_method_names(mirror) - _public_method_names(real) - allowed_mirror_only
+    """The mirror exposes no method py-sdk lacks, beyond ``aclose`` and the
+    deprecated ``get_price_history`` alias (removed from polymarket-client in
+    0.10.0, kept until polysim_polymarket 0.9.0)."""
+    for client_name, real, mirror in _CLIENT_CASES:
+        extra = _public_method_names(mirror) - _public_method_names(real) - _MIRROR_ONLY
         assert not extra, (
             f"{client_name}: mirror exposes method(s) absent from py-sdk (breaks the "
             f"prefix swap): {sorted(extra)}"
@@ -371,11 +346,48 @@ def test_no_mirror_only_surface_methods_beyond_known_conveniences() -> None:
 # ── 3. Stream ``subscribe`` surface ──────────────────────────────────────────
 
 # CORE stream specs the mirror ships; the deferred specs are the
-# sports/comments/equity topics + the RtdsSpec base alias.
+# sports/comments/equity/Chainlink-TWAP topics, the RtdsSpec base alias, and the
+# whole Perps stream-spec family.
 _MIRROR_STREAM_SPECS = frozenset({"MarketSpec", "CryptoPricesSpec", "UserSpec"})
-_DEFERRED_STREAM_SPECS = frozenset(
-    {"SportsSpec", "CommentsSpec", "EquityPricesSpec", "RtdsSpec"}
+# Perps is a whole product the simulator does not paper-trade (see the
+# _PERPS_DEFERRED / _PERPS_SECURE_DEFERRED method sets above), so its six stream
+# specs (plus the ``PerpsSpec`` union alias) are deferred as a block rather than
+# one at a time. They arrived in py-sdk 0.2.0.
+_PERPS_DEFERRED_STREAM_SPECS = frozenset(
+    {
+        "PerpsSpec",
+        "PerpsBboSpec",
+        "PerpsBookSpec",
+        "PerpsCandlesSpec",
+        "PerpsStatisticsSpec",
+        "PerpsTickersSpec",
+        "PerpsTradesSpec",
+    }
 )
+# py-sdk 0.11.0's PolyBolt price streams (authenticated crypto / TWAP / equity
+# prices, plus their ``PriceSpec`` union alias): no PolyBolt feed to proxy.
+_POLYBOLT_DEFERRED_STREAM_SPECS = frozenset(
+    {
+        "PriceSpec",
+        "CryptoPriceSpec",
+        "CryptoTwapPriceSpec",
+        "EquityPriceSpec",
+        "EquityTwapPriceSpec",
+    }
+)
+_DEFERRED_STREAM_SPECS = frozenset(
+    {
+        "SportsSpec",
+        "CommentsSpec",
+        "EquityPricesSpec",
+        "RtdsSpec",
+        # A Chainlink-TWAP-specific variant of the already-implemented
+        # CryptoPricesSpec (30s/60s averaging window, not py-sdk's live tick
+        # feed). No paper-mode analogue: PolySimulator's paper price feed has no
+        # Chainlink TWAP source to stream from.
+        "CryptoPricesChainlinkTwapSpec",
+    }
+) | _PERPS_DEFERRED_STREAM_SPECS | _POLYBOLT_DEFERRED_STREAM_SPECS
 
 
 def test_subscribe_present_on_async_clients_absent_on_sync() -> None:
@@ -445,32 +457,21 @@ def test_stream_spec_coverage_is_exactly_documented() -> None:
     )
 
 
-# ── 4. Self-consistency guards (the test can't silently rot vacuous) ──────────
+# ── 4. Self-consistency ───────────────────────────────────────────────────────
 
 
-def test_documented_deferred_sets_are_disjoint_from_implemented() -> None:
-    """A method can't be BOTH implemented and documented-deferred.
-
-    Guards against a copy-paste error where a name lands in both the implemented
-    list and the deferred set (which would make the coverage check vacuously pass).
-    """
-    for client_name, _real, _mirror, methods, deferred in _CLIENT_CASES:
-        overlap = set(methods) & set(deferred)
-        assert not overlap, (
-            f"{client_name}: method(s) listed BOTH implemented and deferred: {sorted(overlap)}"
-        )
-
-
-def test_every_documented_deferred_method_really_exists_on_pysdk() -> None:
-    """Every name in a deferred set is a REAL py-sdk method (not a typo/phantom).
-
-    A misspelled deferred name would silently never appear in the computed set,
-    weakening the coverage gate. Asserting each exists on the real client keeps the
-    documented set honest.
-    """
-    for client_name, real, _mirror, _methods, deferred in _CLIENT_CASES:
-        for name in deferred:
-            assert hasattr(real, name), (
-                f"{client_name}: documented-deferred {name!r} is not a real py-sdk method "
-                f"(typo, or py-sdk dropped it — pin moved?)"
-            )
+def test_generator_categories_are_disjoint_and_real() -> None:
+    gen = _load_generator()
+    seen: set[str] = set()
+    real_all = set().union(*(_public_method_names(r) for _n, r, _m in _CLIENT_CASES))
+    for _key, (_reason, names) in gen.UNSUPPORTED.items():
+        assert not seen & set(names), f"method in two categories: {seen & set(names)}"
+        seen |= set(names)
+        assert set(names) <= real_all, f"not a py-sdk method: {set(names) - real_all}"
+    hand_all = {
+        m
+        for _n, real, mirror in _CLIENT_CASES
+        for m in _public_method_names(real)
+        if not _is_stub(mirror, m)
+    }
+    assert not set(gen.ROUTES) - hand_all, f"stale ROUTES: {set(gen.ROUTES) - hand_all}"

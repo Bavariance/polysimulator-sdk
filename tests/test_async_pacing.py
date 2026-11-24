@@ -1,11 +1,11 @@
 """Async floor-pacing must hold under concurrency.
 
-The async transport's ``_pace`` reads ``_last_request_ts``, sleeps, then writes
-it back. Without a lock around that read-sleep-write, ``asyncio.gather``-ed
-requests all read the same stale timestamp, all compute the same tiny wait, and
-all fire in one burst — defeating the floor that exists to keep a tight loop
-from tripping the per-second rate bucket. With serialization, N concurrent
-calls pace one-after-another.
+The async transport's ``_pace`` reads the last request's start, sleeps, then
+records the new start. Unless requests take turns across that sleep (a lock
+held across it), ``asyncio.gather``-ed requests all read the same stale start,
+all compute the same tiny wait, and all fire in one burst — defeating the floor
+that exists to keep a tight loop from tripping the per-second rate bucket. With
+serialization, N concurrent calls pace one-after-another.
 
 This is a real-clock timing test (no mocked sleep): serialized pacing makes the
 wall time scale with N; the racy version collapses to ~one floor interval.

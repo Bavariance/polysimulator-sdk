@@ -25,28 +25,34 @@ the async one ``await``\\s). Behaviour parity is structural, not copy-pasted.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
 from polysim_polymarket.clients import _common
+from polysim_polymarket.clients._not_supported import PublicClientNotSupported
 from polysim_polymarket.environments import PRODUCTION, Environment
 from polysim_polymarket.models import (
+    CurrentReward,
     LastTradePrice,
     LastTradePriceForToken,
     Market,
+    MarketReward,
+    MissingTradingApprovals,
     OrderBook,
     OrderSide,
     PriceHistoryInterval,
     PriceHistoryPoint,
     PriceRequest,
+    TradingApprovalsState,
 )
-from polysim_polymarket.pagination import Page, Paginator
+from polysim_polymarket.pagination import Page, Paginator, _EmptyPaginator
 from polysim_sdk import PolySimClient
 from polysim_sdk._http import DEFAULT_BASE_URL
 from polysim_sdk._shared import _decode_cursor, _next_cursor
 
 
-class PublicClient:
+class PublicClient(PublicClientNotSupported):
     """Public, read-only Polymarket-compatible client over the PolySim API.
 
     Drop-in constructor: ``host`` + ``api_key`` cover the PolySim paper path,
@@ -54,13 +60,17 @@ class PublicClient:
     on-chain kwargs a ported bot still passes (``chain_id``, ``signature_type``,
     ``funder``, ``private_key``, ``logger``, …) are accepted and ignored — paper
     trading has no chain, no signer, no funder. The API key is resolved from
-    ``api_key=`` then the ``POLYSIM_API_KEY`` env (via ``PolySimClient``).
+    ``api_key=`` then the ``POLYSIM_API_KEY`` env (via ``PolySimClient``). It is
+    optional, as on py-sdk's ``PublicClient``: without one, public reads work.
 
-    Routing mirrors py-sdk: requests go to ``environment.clob_url``, so a custom
-    :class:`Environment` actually changes where the client talks. An explicit
-    ``host=`` overrides the environment's ``clob_url`` (a convenience the PolySim
-    paper path keeps); without it, ``client.environment.clob_url`` is the real
-    target host.
+    Requests go to ``environment.clob_url``, so a custom :class:`Environment`
+    actually changes where the client talks — a **paper-mode-only**
+    convenience, since real py-sdk 0.7.1's ``Environment`` is opaque and not
+    publicly constructible (see :mod:`polysim_polymarket.environments`). The
+    drop-in-safe way to point a paper client at a different host is the
+    explicit ``host=`` keyword below, which overrides the environment's
+    ``clob_url`` and has no dependency on ``Environment`` at all; without it,
+    ``client.environment.clob_url`` is the real target host.
     """
 
     def __init__(
@@ -74,12 +84,15 @@ class PublicClient:
         # On-chain / py-sdk-only kwargs (chain_id, signature_type, funder,
         # private_key, logger, …) land in **_ignored and have no effect.
         self._environment = environment
-        # py-sdk routes every transport off the Environment, so when no explicit
-        # host= override is given we route to environment.clob_url — that keeps
-        # ``client.environment.clob_url`` honest about where requests actually go
-        # (a custom Environment is respected, not silently ignored). host= still
-        # wins as the explicit override; DEFAULT_BASE_URL is the final fallback
-        # only if the environment carries no clob_url.
+        # py-sdk internally routes every transport off the Environment's
+        # (private, on 0.7.1) clob_url, so when no explicit host= override is
+        # given we route to our own (public, paper-only) environment.clob_url
+        # — that keeps ``client.environment.clob_url`` honest about where
+        # requests actually go (a custom Environment is respected here, not
+        # silently ignored — this is a paper-mode convenience with no
+        # equivalent on real Polymarket 0.7.1, see the class docstring).
+        # host= still wins as the explicit override; DEFAULT_BASE_URL is the
+        # final fallback only if the environment carries no clob_url.
         base_url = host or environment.clob_url or DEFAULT_BASE_URL
         # PolySimClient falls back to POLYSIM_API_KEY when api_key is None.
         self._client = PolySimClient(api_key=api_key, base_url=base_url)
@@ -126,7 +139,12 @@ class PublicClient:
                 return self._client.get_book(market_id, outcome=outcome)
         return self._client.get_book_by_token(tid)
 
-    def get_order_book(self, *, token_id: str) -> OrderBook:
+    def get_order_book(
+        self,
+        *,
+        asset_id: str | None = None,
+        token_id: str | None = None,
+    ) -> OrderBook:
         """Get the order book for a token. Mirrors py-sdk's ``get_order_book``.
 
         Delegates to the proven v1 read path: route the token, fetch the book
@@ -134,10 +152,15 @@ class PublicClient:
         :class:`~polysim_polymarket.models.OrderBook`. An empty ``token_id``
         raises ``UserInputError("token_id is required")`` (py-sdk's guard).
         """
-        _common.require_nonempty_token_id(token_id)
+        token_id = _common.resolve_asset_id(asset_id=asset_id, token_id=token_id)
         return _common.adapt_book(token_id, self._book_for_token(token_id))
 
-    def get_order_books(self, *, token_ids: Sequence[str]) -> tuple[OrderBook, ...]:
+    def get_order_books(
+        self,
+        *,
+        asset_ids: Sequence[str] | None = None,
+        token_ids: Sequence[str] | None = None,
+    ) -> tuple[OrderBook, ...]:
         """Get order books for multiple tokens. Mirrors py-sdk's ``get_order_books``.
 
         One REST read per token (PolySim has no batch-book endpoint), returned
@@ -145,12 +168,12 @@ class PublicClient:
         A bare ``str`` / empty ``token_ids`` raises ``UserInputError`` (py-sdk's
         guard), so ``token_ids="711"`` doesn't char-iterate into three reads.
         """
-        validated = _common.require_nonempty_token_ids(token_ids)
+        validated = _common.resolve_asset_ids(asset_ids=asset_ids, token_ids=token_ids)
         return tuple(self.get_order_book(token_id=tid) for tid in validated)
 
     # ── midpoints / prices / spreads ────────────────────────────────────────
 
-    def get_midpoint(self, *, token_id: str) -> Decimal:
+    def get_midpoint(self, *, asset_id: str | None = None, token_id: str | None = None) -> Decimal:
         """Get the midpoint price for a token. Mirrors py-sdk's ``get_midpoint``.
 
         ``(best_bid + best_ask) / 2`` on the token's book, as a ``Decimal``.
@@ -162,19 +185,30 @@ class PublicClient:
         An empty / non-string ``token_id`` raises ``UserInputError`` (py-sdk's
         guard) before any read.
         """
-        _common.require_nonempty_token_id(token_id)
+        token_id = _common.resolve_asset_id(asset_id=asset_id, token_id=token_id)
         return _common.midpoint_from_book(self._book_for_token(token_id))
 
-    def get_midpoints(self, *, token_ids: Sequence[str]) -> dict[str, Decimal]:
+    def get_midpoints(
+        self,
+        *,
+        asset_ids: Sequence[str] | None = None,
+        token_ids: Sequence[str] | None = None,
+    ) -> dict[str, Decimal]:
         """Get midpoint prices for multiple tokens, keyed by token id.
 
         A bare ``str`` / empty ``token_ids`` raises ``UserInputError`` (py-sdk's
         guard), so ``token_ids="711"`` doesn't char-iterate into three reads.
         """
-        validated = _common.require_nonempty_token_ids(token_ids)
+        validated = _common.resolve_asset_ids(asset_ids=asset_ids, token_ids=token_ids)
         return {tid: self.get_midpoint(token_id=tid) for tid in validated}
 
-    def get_price(self, *, token_id: str, side: OrderSide) -> Decimal:
+    def get_price(
+        self,
+        *,
+        asset_id: str | None = None,
+        token_id: str | None = None,
+        side: OrderSide,
+    ) -> Decimal:
         """Get the executable price for a token side. Mirrors py-sdk's ``get_price``.
 
         Polymarket convention (the price a marketable order would *execute* at):
@@ -188,7 +222,7 @@ class PublicClient:
         (py-sdk's contract): anything other than exactly ``"BUY"`` / ``"SELL"``
         raises ``UserInputError``.
         """
-        _common.require_nonempty_token_id(token_id)
+        token_id = _common.resolve_asset_id(asset_id=asset_id, token_id=token_id)
         _common.validate_side(side)
         return _common.price_from_book(self._book_for_token(token_id), side)
 
@@ -204,44 +238,63 @@ class PublicClient:
         validated = _common.require_nonempty_price_requests(requests)
         out: dict[str, dict[OrderSide, Decimal]] = {}
         for req in validated:
-            out.setdefault(req.token_id, {})[req.side] = self.get_price(
-                token_id=req.token_id, side=req.side
+            out.setdefault(req.asset_id, {})[req.side] = self.get_price(
+                asset_id=req.asset_id, side=req.side
             )
         return out
 
-    def get_spread(self, *, token_id: str) -> Decimal:
+    def get_spread(self, *, asset_id: str | None = None, token_id: str | None = None) -> Decimal:
         """Get the bid-ask spread for a token. Mirrors py-sdk's ``get_spread``.
 
         ``best_ask - best_bid`` on the token's book, as a ``Decimal``. An empty /
         non-string ``token_id`` raises ``UserInputError`` (py-sdk's guard) before
         any read.
         """
-        _common.require_nonempty_token_id(token_id)
+        token_id = _common.resolve_asset_id(asset_id=asset_id, token_id=token_id)
         return _common.spread_from_book(self._book_for_token(token_id))
 
-    def get_spreads(self, *, token_ids: Sequence[str]) -> dict[str, Decimal]:
+    def get_spreads(
+        self,
+        *,
+        asset_ids: Sequence[str] | None = None,
+        token_ids: Sequence[str] | None = None,
+    ) -> dict[str, Decimal]:
         """Get bid-ask spreads for multiple tokens, keyed by token id.
 
         A bare ``str`` / empty ``token_ids`` raises ``UserInputError`` (py-sdk's
         guard), so ``token_ids="711"`` doesn't char-iterate into three reads.
         """
-        validated = _common.require_nonempty_token_ids(token_ids)
+        validated = _common.resolve_asset_ids(asset_ids=asset_ids, token_ids=token_ids)
         return {tid: self.get_spread(token_id=tid) for tid in validated}
 
     # ── last trade price ────────────────────────────────────────────────────
 
-    def get_last_trade_price(self, *, token_id: str) -> LastTradePrice:
+    def get_last_trade_price(
+        self,
+        *,
+        asset_id: str | None = None,
+        token_id: str | None = None,
+    ) -> LastTradePrice | None:
         """Get the most recent trade price for a token. Mirrors ``get_last_trade_price``.
 
-        An empty / non-string ``token_id`` raises ``UserInputError`` (py-sdk's
-        guard) before any read.
+        Returns ``None`` when the token has no trade history (py-sdk 0.6.0's
+        "return None for tokens without trade history" fix — this mirror used to
+        fabricate a ``side="BUY"`` sentinel for that case; that fabrication is
+        exactly the gap py-sdk's fix closes, so we now return ``None`` too). An
+        empty / non-string ``token_id`` raises ``UserInputError`` (py-sdk's guard)
+        before any read.
         """
-        _common.require_nonempty_token_id(token_id)
+        token_id = _common.resolve_asset_id(asset_id=asset_id, token_id=token_id)
         price, side = _common.last_trade_from_book(self._book_for_token(token_id))
-        return LastTradePrice(price=price if price is not None else Decimal("0"), side=side)
+        if price is None:
+            return None
+        return LastTradePrice(price=price, side=side)
 
     def get_last_trade_prices(
-        self, *, token_ids: Sequence[str]
+        self,
+        *,
+        asset_ids: Sequence[str] | None = None,
+        token_ids: Sequence[str] | None = None,
     ) -> tuple[LastTradePriceForToken, ...]:
         """Get the most recent trade prices for multiple tokens. Mirrors the plural.
 
@@ -249,13 +302,13 @@ class PublicClient:
         per-token element carries ``token_id`` alongside the price + side. A bare
         ``str`` / empty ``token_ids`` raises ``UserInputError`` (py-sdk's guard).
         """
-        validated = _common.require_nonempty_token_ids(token_ids)
+        validated = _common.resolve_asset_ids(asset_ids=asset_ids, token_ids=token_ids)
         out: list[LastTradePriceForToken] = []
         for tid in validated:
             price, side = _common.last_trade_from_book(self._book_for_token(tid))
             out.append(
                 LastTradePriceForToken(
-                    token_id=str(tid),
+                    asset_id=str(tid),
                     price=price if price is not None else Decimal("0"),
                     side=side,
                 )
@@ -264,33 +317,115 @@ class PublicClient:
 
     # ── price history ───────────────────────────────────────────────────────
 
+    def list_price_history(
+        self,
+        *,
+        asset_id: str,
+        interval: PriceHistoryInterval | None = None,
+        start: int | datetime | None = None,
+        end: int | datetime | None = None,
+        as_of: int | datetime | None = None,
+        bucket_seconds: int | None = None,
+        page_size: int | None = None,
+    ) -> Paginator[PriceHistoryPoint]:
+        """List historical prices in USDC per share, oldest first.
+
+        Mirrors py-sdk 0.10.0+'s ``list_price_history`` (the Data API v2 read
+        that replaced ``get_price_history``). Validation is py-sdk's, before any
+        request: exactly one of ``interval`` / ``start`` / ``as_of``; ``end``
+        requires ``start``; windows span at most 15 days and ``end`` is
+        exclusive (a point stamped at ``end`` is not served); ``bucket_seconds``
+        bounds; ``page_size`` 1..10000 (default 10000).
+
+        Served by ``GET /v1/prices-history`` (``interval``, ``startTs`` /
+        ``endTs``, ``fidelity`` = ``bucket_seconds`` in minutes). The history is
+        fetched once and paged locally; a ``start`` / ``end`` window wider than
+        7 days is fetched as consecutive 7-day requests, since the upstream
+        refuses a bounded window much past two weeks. A history the API sampled down to its
+        720-point cap (its ``X-Polysim-History-Sampled`` header; on an older API,
+        an ``interval``-only history that reaches the cap) ends on a page with
+        ``limit_reached=True`` (completeness unknown). Pass ``start`` / ``end``
+        for every point. An upstream history failure the API flags raises
+        ``PolyApiException`` (503) instead of yielding an empty history, and a
+        cursor whose rolling window has moved past its last point raises
+        ``UserInputError`` (restart from the first page). ``as_of`` (an exact historical tick) and
+        a ``bucket_seconds`` that is not a whole number of minutes raise
+        :class:`~polysim_polymarket.errors.NotSupportedOnPaper`.
+        """
+        params, size = _common.build_list_price_history_query(
+            method="list_price_history",
+            asset_id=asset_id,
+            interval=interval,
+            start=start,
+            end=end,
+            as_of=as_of,
+            bucket_seconds=bucket_seconds,
+            page_size=page_size,
+        )
+        query_key = _common.price_history_query_key(params)
+        fetched: list[tuple[tuple[PriceHistoryPoint, ...], bool]] = []
+
+        def fetch(cursor: str | None) -> Page[PriceHistoryPoint]:
+            resume = _common.decode_price_history_cursor(cursor, query_key)
+            if not fetched:
+                parts = []
+                for chunk in _common.price_history_request_params(params):
+                    headers: dict[str, str] = {}
+                    payload = self._client._transport.request(
+                        "GET", "/v1/prices-history", params=chunk, response_headers=headers
+                    )
+                    parts.append(
+                        _common.price_history_from_response(
+                            payload, headers, params=chunk, resolution_seconds=bucket_seconds
+                        )
+                    )
+                fetched.append(_common.merge_price_history_parts(parts))
+            points, sampled = fetched[0]
+            return _common.price_history_page(
+                points, resume, size, query_key=query_key, sampled=sampled
+            )
+
+        return Paginator(fetch=fetch)
+
     def get_price_history(
         self,
         *,
-        token_id: str,
+        asset_id: str | None = None,
+        token_id: str | None = None,
         start_ts: int | None = None,
         end_ts: int | None = None,
         fidelity: int | None = None,
         interval: PriceHistoryInterval | None = None,
     ) -> tuple[PriceHistoryPoint, ...]:
-        """Get historical price points for a token. Mirrors py-sdk's ``get_price_history``.
+        """Deprecated: removed from polymarket-client in 0.10.0; use :meth:`list_price_history`.
 
-        Reads PolySimulator's PM-wire ``GET /v1/prices-history?market=<token>``
-        (which returns the exact ``{"history": [{"t", "p"}]}`` envelope
-        Polymarket serves) and returns a **bare** ``tuple[PriceHistoryPoint,
-        ...]`` — py-sdk's return shape (Task C.1), NOT a ``PriceHistory``
-        wrapper. ``start_ts`` / ``end_ts`` / ``fidelity`` / ``interval`` forward
-        as py-sdk's exact PM query-param names (``startTs`` / ``endTs`` /
-        ``fidelity`` / ``interval``).
-
-        Input validation mirrors py-sdk's ``build_price_history_request``:
-        ``token_id`` must be a non-empty string; ``start_ts`` / ``end_ts`` are
-        non-negative ints; ``fidelity`` is a positive int; ``interval`` must be
-        one of py-sdk's allowed values — each bad value raises ``UserInputError``
-        before any request. A malformed response (non-dict, or ``history`` not a
-        list) raises ``UnexpectedResponseError`` (py-sdk's ``parse_price_history``
-        contract), rather than silently returning an empty tuple.
+        Kept for one minor version (removed in polysim_polymarket 0.9.0) with
+        the 0.9 contract: same parameters and ``UserInputError`` validation,
+        ``GET /v1/prices-history``, a bare ``tuple[PriceHistoryPoint, ...]``.
+        The points are the 0.10+ model; the old ``point.t`` / ``point.p`` still
+        read as deprecated properties. Emits ``DeprecationWarning``.
         """
+        _common.warn_get_price_history_deprecated()
+        return self._price_history_legacy(
+            asset_id=asset_id,
+            token_id=token_id,
+            start_ts=start_ts,
+            end_ts=end_ts,
+            fidelity=fidelity,
+            interval=interval,
+        )
+
+    def _price_history_legacy(
+        self,
+        *,
+        asset_id: str | None = None,
+        token_id: str | None = None,
+        start_ts: int | None = None,
+        end_ts: int | None = None,
+        fidelity: int | None = None,
+        interval: PriceHistoryInterval | None = None,
+    ) -> tuple[PriceHistoryPoint, ...]:
+        token_id = _common.resolve_asset_id(asset_id=asset_id, token_id=token_id)
         params = _common.build_price_history_params(
             token_id=token_id,
             start_ts=start_ts,
@@ -298,16 +433,22 @@ class PublicClient:
             fidelity=fidelity,
             interval=interval,
         )
-        payload = self._client._transport.request("GET", "/v1/prices-history", params=params)
+        headers: dict[str, str] = {}
+        payload = self._client._transport.request(
+            "GET", "/v1/prices-history", params=params, response_headers=headers
+        )
         history = _common.parse_price_history(payload)
-        return _common.map_price_history(history)
+        return _common.map_price_history_with_headers(
+            history, headers, resolution_seconds=fidelity * 60 if fidelity is not None else None
+        )
 
     # ── market-order price estimation ───────────────────────────────────────
 
     def estimate_market_price(
         self,
         *,
-        token_id: str,
+        asset_id: str | None = None,
+        token_id: str | None = None,
         side: OrderSide,
         amount: Decimal | int | float | str | None = None,
         shares: Decimal | int | float | str | None = None,
@@ -340,6 +481,7 @@ class PublicClient:
         Up/Down warning: walks the outcome's synthetic ~0.99 ladder, so the
         result is the cost of the *outcome* token, not the underlying asset.
         """
+        token_id = _common.resolve_asset_id(asset_id=asset_id, token_id=token_id)
         notional = _common.validate_estimate_inputs(
             token_id=token_id, side=side, amount=amount, shares=shares, order_type=order_type
         )
@@ -388,8 +530,8 @@ class PublicClient:
         condition_ids: str | Sequence[str] | None = None,
         cyom: bool | None = None,
         decimalized: bool | None = None,
-        end_date_max: str | None = None,
-        end_date_min: str | None = None,
+        end_date_max: str | datetime | None = None,
+        end_date_min: str | datetime | None = None,
         game_id: str | None = None,
         ids: int | Sequence[int] | None = None,
         include_tag: bool | None = None,
@@ -398,18 +540,22 @@ class PublicClient:
         locale: str | None = None,
         market_maker_addresses: str | Sequence[str] | None = None,
         order: str | None = None,
+        onchain_event_ids: str | Sequence[str] | None = None,
         position_ids: str | Sequence[str] | None = None,
         question_ids: str | Sequence[str] | None = None,
         related_tags: bool | None = None,
+        request_ids: str | Sequence[str] | None = None,
+        resolution_status: str | None = None,
         rfq_enabled: bool | None = None,
         rewards_min_size: float | None = None,
         slug: str | Sequence[str] | None = None,
         sports_market_types: str | Sequence[str] | None = None,
-        start_date_max: str | None = None,
-        start_date_min: str | None = None,
+        start_date_max: str | datetime | None = None,
+        start_date_min: str | datetime | None = None,
         tag_id: int | None = None,
         tag_match: str | None = None,
         uma_resolution_status: str | None = None,
+        version: str | Sequence[str] | None = None,
         volume_num_max: float | None = None,
         volume_num_min: float | None = None,
         page_size: int = 20,
@@ -427,6 +573,12 @@ class PublicClient:
         adapted from PolySim's offset model onto py-sdk's cursor surface via the
         shared cursor<->offset helpers.
         """
+        _common.reject_unserved_market_filters(
+            onchain_event_ids=onchain_event_ids,
+            request_ids=request_ids,
+            resolution_status=resolution_status,
+            version=version,
+        )
         forward = _common.list_markets_forward(closed=closed, order=order, ascending=ascending)
         limit = _common.resolve_page_size(page_size)
 
@@ -440,3 +592,39 @@ class PublicClient:
             return Page(items=items, has_more=len(rows) >= limit, next_cursor=next_cur)
 
         return Paginator(fetch=fetch)
+
+    # ── rewards (paper: honest empties, as on the secure client) ────────────
+
+    def list_current_rewards(self, *, sponsored: bool | None = None) -> Paginator[CurrentReward]:
+        """List current rewards — PAPER stub (empty paginator, no request).
+
+        Mirrors py-sdk's public ``list_current_rewards``. PolySimulator runs no
+        liquidity-rewards programme, so there is nothing to list; ``sponsored``
+        is accepted for parity and inert. Same result as the secure client.
+        """
+        return _EmptyPaginator()  # type: ignore[return-value]
+
+    def list_market_rewards(
+        self, *, condition_id: str, sponsored: bool | None = None
+    ) -> Paginator[MarketReward]:
+        """List a market's rewards — PAPER stub (empty paginator, no request).
+
+        Mirrors py-sdk's public ``list_market_rewards``; ``condition_id`` /
+        ``sponsored`` are accepted for parity and inert.
+        """
+        return _EmptyPaginator()  # type: ignore[return-value]
+
+    # ── trading approvals ───────────────────────────────────────────────────
+
+    def get_trading_approvals_state(self, *, wallet: str) -> TradingApprovalsState:
+        """Get a wallet's current on-chain trading-approval state — PAPER stub.
+
+        Mirrors py-sdk's ``PublicClient.get_trading_approvals_state`` (v0.7.0,
+        "DEV-565"). Paper trading has no on-chain allowances to lack, so this is
+        an HONEST always-approved read (no network call): it does not validate
+        or look up ``wallet`` — it always reports full approval, no matter what
+        wallet address is passed. Pairs with the existing
+        ``SecureClient.setup_trading_approvals`` no-op: a bot ported to real
+        Polymarket calls this right after to confirm approvals landed.
+        """
+        return TradingApprovalsState(missing=MissingTradingApprovals(), is_fully_approved=True)
