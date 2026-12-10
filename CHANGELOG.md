@@ -6,6 +6,12 @@ The install name is `polysimulator`; the import names are `polysim_sdk`,
 0.5.0 was never uploaded separately; its changes are included in 0.6.0.
 Upgrading from 0.4.3 means reading the 0.6.0 and 0.5.0 sections below.
 
+## 0.8.1 - 2026-12-10
+
+Documentation and package metadata only; the code is the same as 0.8.0. The
+README leads with a paper trading quickstart and the MCP server. The previous
+README moved unchanged to [the SDK reference](docs/reference.md).
+
 ## 0.8.0 — 2026-11-24
 
 PyPI: [`polysimulator` 0.8.0](https://pypi.org/project/polysimulator/0.8.0/).

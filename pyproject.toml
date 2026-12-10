@@ -4,14 +4,24 @@ build-backend = "hatchling.build"
 
 [project]
 name = "polysimulator"
-version = "0.8.0"
-description = "Python SDK for the PolySimulator paper-trading API, with py-clob-client v1 drop-in parity (not py-clob-client-v2) and a polysim_polymarket paper-mode mirror of Polymarket's unified py-sdk (polymarket-client 0.20.1)."
+version = "0.8.1"
+description = "Polymarket paper trading for Python: test a trading bot on live order books without real money."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
 authors = [{ name = "Bavariance" }]
-keywords = ["polymarket", "polysimulator", "trading", "paper-trading", "api-sdk"]
+keywords = [
+    "polymarket",
+    "polysimulator",
+    "paper trading",
+    "trading bots",
+    "order book",
+    "prediction markets",
+    "sandbox",
+    "simulator",
+    "api-sdk",
+]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
@@ -60,6 +70,8 @@ Homepage = "https://polysimulator.com"
 Documentation = "https://docs.polysimulator.com"
 "API Reference" = "https://docs.polysimulator.com/api-reference/overview"
 Repository = "https://github.com/Bavariance/polysimulator-sdk"
+Changelog = "https://github.com/Bavariance/polysimulator-sdk/blob/main/CHANGELOG.md"
+"MCP server" = "https://github.com/Bavariance/polysimulator-mcp"
 
 [tool.hatch.build.targets.wheel]
 packages = ["polysim_sdk", "polysim_clob_client", "polysim_polymarket"]
